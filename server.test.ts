@@ -2586,6 +2586,10 @@ describe("polecat_report schema", () => {
     expect(() => reportRules.parse({ state: "blocked", blocker: "  ", recommendation: "x" })).toThrow();
     expect(() => reportRules.parse({ state: "blocked", blocker: "x", recommendation: "  " })).toThrow();
     expect(reportRules.parse({ state: "idle" }).state).toBe("idle");
+    expect(() => reportRules.parse({ state: "idle", blocker: "x" })).toThrow();
+    expect(() => reportRules.parse({ state: "failed", blocker: "x" })).toThrow();
+    expect(reportRules.parse({ state: "failed", result: "Lint broke" }).state).toBe("failed");
+    expect(() => parseReport({ state: "ready" })).toThrow(/Invalid polecat_report: result: /);
     expect(
       reportRules.parse({ state: "blocked", blocker: "Needs creds", recommendation: "Log in" }).state,
     ).toBe("blocked");
