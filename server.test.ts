@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   createFakePluginHost,
   makePluginAgentConfigurationContext,
@@ -23,6 +24,9 @@ import plugin, {
   looksLikeGiteaCli,
   parseForgePrState,
   parsePrUrls,
+  parseReport,
+  reportParams,
+  reportRules,
   type Bead,
 } from "./server";
 
@@ -2562,5 +2566,23 @@ describe("worker controls (townNudge / townInterrupt / townEnd)", () => {
     expect(toMayor![0] as { input: { type: string; text: string }[] }).toMatchObject({
       input: [{ type: "text", text: expect.stringContaining("Watch the totals.") }],
     });
+  });
+});
+
+describe("polecat_report schema", () => {
+  it("exports a top-level object JSON schema for provider tool validation", () => {
+    const schema = z.toJSONSchema(reportParams) as { type?: string; anyOf?: unknown };
+    expect(schema.type).toBe("object");
+    expect(schema.anyOf).toBeUndefined();
+  });
+
+  it("enforces ready and blocked rules at runtime", () => {
+    expect(() => reportRules.parse({ state: "ready" })).toThrow();
+    expect(() => reportRules.parse({ state: "blocked", blocker: "x" })).toThrow();
+    expect(() => reportRules.parse({ state: "blocked", recommendation: "x" })).toThrow();
+    expect(reportRules.parse({ state: "ready", result: "Done." }).state).toBe("ready");
+    expect(
+      reportRules.parse({ state: "blocked", blocker: "Needs creds", recommendation: "Log in" }).state,
+    ).toBe("blocked");
   });
 });
