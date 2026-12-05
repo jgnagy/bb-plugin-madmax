@@ -1865,13 +1865,17 @@ describe.skipIf(!bdAvailable)("madmax ledger (real bd)", () => {
     const archives = host.harness.inspection.sdk.callsTo("threads.archive") as [{ threadId: string }][];
     expect(archives.some((call) => call[0].threadId === spawnedDup)).toBe(true);
     expect(archives.some((call) => call[0].threadId === mayorId)).toBe(false);
-    // The survivor was nudged to stand the duplicate down.
+    // The stand-down is silent for the survivor: no user-visible message —
+    // it fired on every config-write reload and the survivor needs no action
+    // — but the town feed keeps the record.
     const sends = host.harness.inspection.sdk.callsTo("threads.send") as [{ threadId: string; input?: unknown }][];
     expect(
-      sends.some(
-        (call) => call[0].threadId === mayorId && JSON.stringify(call[0].input ?? null).includes("standing down"),
-      ),
-    ).toBe(true);
+      sends.some((call) => JSON.stringify(call[0].input ?? null).includes("standing down")),
+    ).toBe(false);
+    const events = host.bb.storage.database()
+      .prepare("SELECT kind, message FROM town_events WHERE message LIKE '%stood down%'")
+      .all() as { kind: string; message: string }[];
+    expect(events.some((event) => event.kind === "mayor")).toBe(true);
   });
 
 });

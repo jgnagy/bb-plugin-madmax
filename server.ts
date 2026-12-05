@@ -1542,8 +1542,9 @@ export default async function plugin(bb: BbPluginApi) {
     // above usually catch a live Mayor the DB lost or mis-marked, but a
     // genuine race (or an older Mayor the latest one doesn't cover) can still
     // spawn a second. Verify no *other* Mayor is actually alive; if one is,
-    // nudge it and stand this duplicate down rather than run two Mayors at
-    // once.
+    // stand this duplicate down rather than run two Mayors at once. The
+    // survivor needs no message — it is already coordinating, and a nudge on
+    // every config-write reload is pure noise; the town feed keeps the record.
     const others = (allMayors.all() as ManagedRow[]).filter((row) => row.role === "mayor" && row.thread_id !== thread.id);
     for (const other of others) {
       let live: { deletedAt?: string | null; archivedAt?: string | null } | null = null;
@@ -1553,16 +1554,6 @@ export default async function plugin(bb: BbPluginApi) {
         continue;
       }
       if (!live || live.deletedAt !== null || live.archivedAt !== null) continue;
-      try {
-        await bb.sdk.threads.send({
-          threadId: other.thread_id,
-          mode: "queue-if-active",
-          input: [{ type: "text", text: clip(`A second Mayor thread (${thread.id}) was just started and is standing down — you are the town's only Mayor now. Ignore the duplicate and keep coordinating.`, MAX_RESULT_LENGTH), mentions: [] }],
-          senderThreadId: thread.id,
-        });
-      } catch {
-        /* best effort — the duplicate stands down regardless */
-      }
       const now = Date.now();
       db.prepare(`UPDATE town_threads SET state='complete', updated_at=? WHERE thread_id=?`).run(now, thread.id);
       reloadRoles();
