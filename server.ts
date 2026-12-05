@@ -38,6 +38,11 @@ const BUSY_STATUSES = new Set(["active", "starting", "stopping", "pending"]);
 const REALTIME_CHANNEL = "town-changed";
 const BD_TIMEOUT_MS = 60_000;
 const LEDGER_CACHE_MS = 5_000;
+// A Mayor-spawn claim lives this long; a crashed process cannot wedge the
+// town longer than the TTL. The loser of a claim race waits this long once
+// for the holder to finish before falling back to the DB's live Mayor.
+const MAYOR_SPAWN_LOCK_TTL_MS = 75_000;
+const MAYOR_SPAWN_LOCK_RETRY_MS = 1_000;
 
 const roleSchema = z.enum(["mayor", "polecat", "reviewer", "buzzard", "imperator"]);
 type PatrolRole = "buzzard" | "imperator";
@@ -703,6 +708,12 @@ export default async function plugin(bb: BbPluginApi) {
     )`,
     `ALTER TABLE rigs ADD COLUMN forge TEXT`,
     `ALTER TABLE town_threads ADD COLUMN last_report_at INTEGER`,
+    `CREATE TABLE IF NOT EXISTS spawn_locks (
+      key TEXT PRIMARY KEY,
+      pid INTEGER NOT NULL,
+      claimed_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    )`,
   ]);
 
   const allRows = db.prepare(`SELECT * FROM town_threads ORDER BY created_at ASC`);
@@ -719,6 +730,19 @@ export default async function plugin(bb: BbPluginApi) {
   const rigById = db.prepare<[string]>(`SELECT * FROM rigs WHERE project_id=?`);
   const pendingAlerts = db.prepare(
     `SELECT * FROM alert_outbox WHERE delivered_at IS NULL ORDER BY created_at ASC LIMIT 100`,
+  );
+  const spawnLockByKey = db.prepare<[string]>(
+    `SELECT key, pid, claimed_at, expires_at FROM spawn_locks WHERE key=?`,
+  );
+  const spawnLockClaim = db.prepare(
+    `INSERT INTO spawn_locks (key, pid, claimed_at, expires_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET pid=excluded.pid, claimed_at=excluded.claimed_at, expires_at=excluded.expires_at`,
+  );
+  const spawnLockRefresh = db.prepare(
+    `UPDATE spawn_locks SET expires_at=? WHERE key=? AND pid=?`,
+  );
+  const spawnLockRelease = db.prepare(
+    `DELETE FROM spawn_locks WHERE key=? AND pid=?`,
   );
 
   let roles = new Map<string, ManagedRow>();
@@ -1323,6 +1347,129 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  // ── Cross-process Mayor-spawn claim ───────────────────────────────────
+  //
+  // Two bb processes can reach the "start the Mayor" decision at the same
+  // time — a daemon restart, a plugin reload, a config write. The in-memory
+  // in-flight map only dedupes within one process, so the claim lives in the
+  // plugin database: one row per project, taken inside BEGIN IMMEDIATE so
+  // SQLite serializes the race across processes. The holder proceeds; anyone
+  // who finds a fresh claim reuses the live Mayor instead of spawning a
+  // duplicate alongside it. Claims expire after a short TTL so a crashed
+  // process can never wedge the town.
+
+  function mayorSpawnLockKey(target: string) {
+    return `mayor_spawn_lock:${target}`;
+  }
+
+  function tryClaimMayorSpawn(target: string): boolean {
+    const key = mayorSpawnLockKey(target);
+    let acquired = false;
+    db.transaction(() => {
+      const now = Date.now();
+      const held = spawnLockByKey.get(key) as { expires_at: number } | undefined;
+      // A fresh claim blocks whoever holds it — including a sibling plugin
+      // instance in this same process, which may be mid-spawn itself.
+      if (held && held.expires_at > now) return;
+      spawnLockClaim.run(key, process.pid, now, now + MAYOR_SPAWN_LOCK_TTL_MS);
+      acquired = true;
+    }).immediate();
+    return acquired;
+  }
+
+  async function claimMayorSpawn(target: string): Promise<boolean> {
+    try {
+      if (tryClaimMayorSpawn(target)) return true;
+    } catch (error) {
+      bb.log.warn(`Could not claim the Mayor spawn lock: ${String(error)}`);
+    }
+    // The holder may finish its spawn any moment; give it one short chance
+    // to release before falling back to the DB's live Mayor.
+    await new Promise((resolve) => setTimeout(resolve, MAYOR_SPAWN_LOCK_RETRY_MS));
+    try {
+      return tryClaimMayorSpawn(target);
+    } catch (error) {
+      bb.log.warn(`Could not claim the Mayor spawn lock: ${String(error)}`);
+      return false;
+    }
+  }
+
+  function refreshMayorSpawn(target: string) {
+    spawnLockRefresh.run(Date.now() + MAYOR_SPAWN_LOCK_TTL_MS, mayorSpawnLockKey(target), process.pid);
+  }
+
+  function releaseMayorSpawn(target: string) {
+    // Only release a claim this process still holds — never one that expired
+    // and was retaken by another process in the meantime.
+    spawnLockRelease.run(mayorSpawnLockKey(target), process.pid);
+  }
+
+  // ── Find-or-create the Mayor against bb itself ─────────────────────────
+  //
+  // bb is the live source of truth: a Mayor thread can be running there
+  // while town_threads has no row for it (a crash between spawn and record)
+  // or wrongly marks it terminal (a transient transport error). Before
+  // spawning, look for a live thread this plugin spawned as the Mayor —
+  // tagged with pluginMetadata role=mayor — and adopt it instead.
+
+  type ListedThreadRow = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
+
+  async function findLiveMayorThread(target: string): Promise<ListedThreadRow | null> {
+    try {
+      let found: ListedThreadRow | null = null;
+      for (let offset = 0; ; offset += 200) {
+        const page = await bb.sdk.threads.list({
+          projectId: target,
+          archived: false,
+          originPluginId: bb.pluginId,
+          limit: 200,
+          offset,
+        });
+        const live = page.filter((thread) => thread.deletedAt === null && thread.archivedAt === null);
+        if (live.length > 0) {
+          const metadata = await bb.sdk.threads.experimental_listPluginMetadata({
+            threadIds: live.map((thread) => thread.id),
+          });
+          for (const row of metadata.threads) {
+            if ((row.metadata as { role?: unknown } | null)?.role !== "mayor") continue;
+            const thread = live.find((candidate) => candidate.id === row.threadId);
+            // If several carry the marker (a past bug), the newest wins.
+            if (thread && (!found || thread.createdAt > found.createdAt)) found = thread;
+          }
+        }
+        if (page.length < 200) break;
+      }
+      return found;
+    } catch (error) {
+      // The lookup is best-effort: a transport failure must not block the
+      // start flow, which still has the DB decision and the spawn backstop.
+      bb.log.warn(`Could not look for a live Mayor in bb; falling back to the town records: ${String(error)}`);
+      return null;
+    }
+  }
+
+  /** Record or reconcile the town_threads row of a live Mayor thread bb confirms. */
+  async function recordLiveMayor(thread: ListedThreadRow, target: string) {
+    const existing = db
+      .prepare<[string]>(`SELECT * FROM town_threads WHERE thread_id=?`)
+      .get(thread.id) as ManagedRow | undefined;
+    if (existing) {
+      // The row exists but may be stale or terminal — reconcile it against
+      // the live thread so the town records catch up with bb.
+      await reconcileThread(existing, await ensureSection());
+      return;
+    }
+    insertThread({
+      threadId: thread.id,
+      role: "mayor",
+      projectId: target,
+      title: thread.title ?? `Mayor · ${await projectName(target)}`,
+      state: BUSY_STATUSES.has(thread.status) ? "active" : "idle",
+      status: thread.status,
+    });
+    logEvent("mayor", `Adopted live Mayor ${thread.id} into the town records`, thread.id);
+  }
+
   async function spawnMayor(target: string, previous?: ManagedRow) {
     const values = await settings.get();
     const sectionId = await ensureSection();
@@ -1368,6 +1515,9 @@ export default async function plugin(bb: BbPluginApi) {
       sectionId,
       visibility: "visible",
       title,
+      // The marker lets a later ensureMayor find this thread in bb itself
+      // (the live source of truth) when the town records go stale.
+      pluginMetadata: { role: "mayor", town: target },
       ...(values.mayorProvider ? { providerId: values.mayorProvider as string } : {}),
       ...(values.mayorModel ? { model: values.mayorModel as string } : {}),
       ...(values.mayorReasoning ? { reasoningLevel: values.mayorReasoning as string } : {}),
@@ -1388,11 +1538,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
     insertThread({ threadId: thread.id, role: "mayor", projectId: target, title, state: "starting", status: thread.status });
     logEvent("mayor", `Mayor started: ${title}`, thread.id);
-    // Backstop against duplicate Mayors: the reconcile above usually catches a
-    // live-but-terminal-in-the-DB Mayor and reuses it, but a genuine race (or
-    // an older Mayor the latest one doesn't cover) can still spawn a second.
-    // Verify no *other* Mayor is actually alive; if one is, nudge it and stand
-    // this duplicate down rather than run two Mayors at once.
+    // Backstop against duplicate Mayors: the reconcile and the bb-side lookup
+    // above usually catch a live Mayor the DB lost or mis-marked, but a
+    // genuine race (or an older Mayor the latest one doesn't cover) can still
+    // spawn a second. Verify no *other* Mayor is actually alive; if one is,
+    // nudge it and stand this duplicate down rather than run two Mayors at
+    // once.
     const others = (allMayors.all() as ManagedRow[]).filter((row) => row.role === "mayor" && row.thread_id !== thread.id);
     for (const other of others) {
       let live: { deletedAt?: string | null; archivedAt?: string | null } | null = null;
@@ -1436,20 +1587,46 @@ export default async function plugin(bb: BbPluginApi) {
     const inFlight = mayorStarts.get(target);
     if (inFlight) return inFlight;
     const start = (async () => {
-      // Reconcile the LATEST Mayor against its live status before deciding to
-      // spawn — even when the DB marks it terminal. A transport error can mark
-      // a live thread failed, and reusing the live Mayor avoids spawning a
-      // duplicate. Only the latest Mayor matters; older ones are retired.
-      const latest = latestMayor.get() as ManagedRow | undefined;
-      if (latest && latest.project_id === target) {
-        await reconcileThread(latest, await ensureSection());
-        const reconciled = roles.get(latest.thread_id);
-        if (reconciled && !["failed", "deleted", "archived", "complete"].includes(reconciled.state)) {
-          return { threadId: reconciled.thread_id, created: false };
+      // Claim the spawn across processes before deciding anything: a daemon
+      // restart or config-write reload can run two decides at once, and the
+      // in-memory map below only dedupes within this process.
+      const claimed = await claimMayorSpawn(target);
+      if (!claimed) {
+        // Another process is deciding right now — never spawn alongside it.
+        // Reuse the live Mayor the records already know about, if any.
+        const live = activeMayor.get() as ManagedRow | undefined;
+        if (live && live.project_id === target) {
+          return { threadId: live.thread_id, created: false };
         }
+        throw new Error(`Another bb process is already starting the Mayor for ${target}; try again in a moment.`);
       }
-      const previous = latestMayor.get() as ManagedRow | undefined;
-      return spawnMayor(target, previous);
+      try {
+        // Reconcile the LATEST Mayor against its live status before deciding to
+        // spawn — even when the DB marks it terminal. A transport error can mark
+        // a live thread failed, and reusing the live Mayor avoids spawning a
+        // duplicate. Only the latest Mayor matters; older ones are retired.
+        const latest = latestMayor.get() as ManagedRow | undefined;
+        if (latest && latest.project_id === target) {
+          await reconcileThread(latest, await ensureSection());
+          const reconciled = roles.get(latest.thread_id);
+          if (reconciled && !["failed", "deleted", "archived", "complete"].includes(reconciled.state)) {
+            return { threadId: reconciled.thread_id, created: false };
+          }
+        }
+        // bb itself is the live source of truth: the Mayor may be running
+        // there while town_threads has no row or wrongly marks it terminal.
+        // Adopt that thread instead of spawning a duplicate.
+        const liveMayor = await findLiveMayorThread(target);
+        if (liveMayor) {
+          await recordLiveMayor(liveMayor, target);
+          return { threadId: liveMayor.id, created: false };
+        }
+        const previous = latestMayor.get() as ManagedRow | undefined;
+        refreshMayorSpawn(target);
+        return spawnMayor(target, previous);
+      } finally {
+        releaseMayorSpawn(target);
+      }
     })();
     mayorStarts.set(target, start);
     try {
