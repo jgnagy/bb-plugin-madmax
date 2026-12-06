@@ -518,6 +518,50 @@ describe("madmax town backend", () => {
     expect(status.mayor?.threadId).toBe(holderId);
   });
 
+  it("falls through a claim-loser row that reconcile marks failed and adopts a live Mayor", async () => {
+    const host = await makeHost();
+    const { started } = await startTown(host);
+    const unrecordedId = "thr_unrecorded_live_mayor";
+    // The recorded Mayor's bb thread has errored, while a newer Mayor thread
+    // exists in bb with no town_threads row. Reconcile must retire the stale
+    // row and the loser must adopt the live thread, not return the failed row.
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      args.threadId === started.threadId
+        ? makeThreadResponse({ id: args.threadId, status: "error", deletedAt: null, archivedAt: null })
+        : makeThreadResponse({ id: args.threadId, status: "idle", deletedAt: null, archivedAt: null }));
+    host.harness.inspection.sdk.stub("threads.list", () => [
+      makeThreadResponse({ id: started.threadId, status: "error", deletedAt: null, archivedAt: null }),
+      makeThreadResponse({ id: unrecordedId, status: "idle", deletedAt: null, archivedAt: null }),
+    ]);
+    host.harness.inspection.sdk.stub("threads.experimental_listPluginMetadata", () => ({
+      threads: [
+        { threadId: started.threadId, metadata: { role: "mayor", town: "proj_town" } },
+        { threadId: unrecordedId, metadata: { role: "mayor", town: "proj_town" } },
+      ],
+    }));
+    host.bb.storage.database()
+      .prepare("INSERT INTO spawn_locks (key, pid, token, claimed_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+      .run("mayor_spawn_lock:proj_town", process.pid + 4242, "holder-instance", Date.now(), Date.now() + 60_000);
+
+    const again = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    expect(again.created).toBe(false);
+    expect(again.threadId).toBe(unrecordedId);
+    // Only the first start's spawn; the loser adopted instead of spawning.
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    // The stale row was reconciled to failed before the fall-through.
+    const stale = host.bb.storage.database()
+      .prepare("SELECT state FROM town_threads WHERE thread_id=?")
+      .get(started.threadId) as { state: string };
+    expect(stale.state).toBe("failed");
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      mayor: { threadId: string } | null;
+    };
+    expect(status.mayor?.threadId).toBe(unrecordedId);
+  });
+
   it("a fresh claim from another process blocks the spawn and reuses the live Mayor", async () => {
     const host = await makeHost();
     const { started } = await startTown(host);

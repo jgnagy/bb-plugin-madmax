@@ -768,15 +768,15 @@ export default async function plugin(bb: BbPluginApi) {
 
   const allRows = db.prepare(`SELECT * FROM town_threads ORDER BY created_at ASC`);
   const activeMayor = db.prepare(
-    `SELECT * FROM town_threads WHERE role='mayor' AND state NOT IN ('failed','deleted','archived','complete') ORDER BY created_at DESC LIMIT 1`,
+    `SELECT * FROM town_threads WHERE role='mayor' AND state NOT IN ('failed','deleted','archived','complete') ORDER BY created_at DESC, rowid DESC LIMIT 1`,
   );
   // The start flow asks about one project at a time; a town-wide "latest"
   // would let another project's Mayor shadow the target's.
   const liveMayorByProject = db.prepare<[string]>(
-    `SELECT * FROM town_threads WHERE role='mayor' AND project_id=? AND state NOT IN ('failed','deleted','archived','complete') ORDER BY created_at DESC LIMIT 1`,
+    `SELECT * FROM town_threads WHERE role='mayor' AND project_id=? AND state NOT IN ('failed','deleted','archived','complete') ORDER BY created_at DESC, rowid DESC LIMIT 1`,
   );
   const latestMayorByProject = db.prepare<[string]>(
-    `SELECT * FROM town_threads WHERE role='mayor' AND project_id=? ORDER BY created_at DESC LIMIT 1`,
+    `SELECT * FROM town_threads WHERE role='mayor' AND project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
   );
   const allMayors = db.prepare(
     `SELECT * FROM town_threads WHERE role='mayor' AND state NOT IN ('complete','archived','deleted') ORDER BY created_at DESC`,
@@ -3424,10 +3424,15 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function buildStatus() {
-    const mayor = mayorRow();
+    const townProjectId = await configuredTownProject();
+    // The status' Mayor is the town's Mayor, not whichever project happens to
+    // have the newest active row.
+    const mayor = townProjectId
+      ? ((liveMayorByProject.get(townProjectId) as ManagedRow | undefined) ?? null)
+      : null;
     return {
       sectionId: storedSectionId(),
-      townProjectId: await configuredTownProject(),
+      townProjectId,
       townPath: (await townSource())?.path ?? null,
       mayor: mayor ? toManaged(mayor) : null,
       threads: [...roles.values()].map(toManaged),
