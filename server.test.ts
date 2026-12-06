@@ -365,6 +365,44 @@ describe("madmax town backend", () => {
     expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
   });
 
+  it("reports no Mayor when the configured town has none", async () => {
+    const host = await makeHost();
+    const { started } = await startTown(host);
+    // A live Mayor exists in proj_town, but the town now points elsewhere.
+    // status must not show the other project's Mayor as the town's.
+    await host.harness.behavior.setSettings({ townProject: "proj_other" });
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      townProjectId: string | null;
+      mayor: { threadId: string } | null;
+      threads: { threadId: string }[];
+    };
+    expect(status.townProjectId).toBe("proj_other");
+    expect(status.mayor).toBeNull();
+    // It is still tracked on the roster, just not as this town's Mayor.
+    expect(status.threads.some((thread) => thread.threadId === started.threadId)).toBe(true);
+  });
+
+  it("treats the later same-millisecond Mayor row as the latest", async () => {
+    const host = await makeHost();
+    await startTown(host);
+    const db = host.bb.storage.database();
+    // Drop the project/created_at index so ordering has no incidental
+    // tiebreak: only the explicit rowid DESC can pick the later insert.
+    db.exec("DROP INDEX IF EXISTS town_threads_project");
+    const at = Date.now();
+    const insert = db.prepare(
+      "INSERT INTO town_threads (thread_id, role, project_id, mayor_thread_id, worker_thread_id, bead_id, tier, title, state, status, active_since, active_cycle, stall_alerted_cycle, created_at, updated_at) " +
+        "VALUES (?, 'mayor', 'proj_town', NULL, NULL, NULL, NULL, 'Mayor · MyTown', 'idle', 'idle', NULL, 0, NULL, ?, ?)",
+    );
+    insert.run("thr_tie_first", at, at);
+    insert.run("thr_tie_second", at, at);
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      mayor: { threadId: string } | null;
+    };
+    // Identical created_at values: the later insert wins deterministically.
+    expect(status.mayor?.threadId).toBe("thr_tie_second");
+  });
+
   it("two concurrent starts share one in-process start", async () => {
     const host = await makeHost();
     stubTownStart(host);
