@@ -1469,13 +1469,11 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function findLiveMayorThread(target: string): Promise<ListedThreadRow | null> {
     const pageSize = 200;
-    // Bound the walk so a server that ignores `offset` cannot loop forever.
-    const MAX_PAGES = 50;
     try {
       let found: ListedThreadRow | null = null;
       const seen = new Set<string>();
       let offset = 0;
-      for (let pageNumber = 0; pageNumber < MAX_PAGES; pageNumber += 1) {
+      for (;;) {
         const page = await bb.sdk.threads.list({
           projectId: target,
           archived: false,
@@ -1620,13 +1618,16 @@ export default async function plugin(bb: BbPluginApi) {
     // every config-write reload is pure noise; the town feed keeps the record.
     const others = (allMayors.all() as ManagedRow[]).filter((row) => row.role === "mayor" && row.thread_id !== thread.id);
     for (const other of others) {
-      let live: { deletedAt?: string | null; archivedAt?: string | null } | null = null;
+      let live: { status?: string; deletedAt?: string | null; archivedAt?: string | null } | null = null;
       try {
-        live = (await bb.sdk.threads.get({ threadId: other.thread_id })) as { deletedAt?: string | null; archivedAt?: string | null } | null;
+        live = (await bb.sdk.threads.get({ threadId: other.thread_id })) as
+          { status?: string; deletedAt?: string | null; archivedAt?: string | null } | null;
       } catch {
         continue;
       }
-      if (!live || live.deletedAt !== null || live.archivedAt !== null) continue;
+      // An errored thread is a failed Mayor, not a live one (stateFromLive
+      // maps error→failed): never hand the town to it over a healthy spawn.
+      if (!live || live.deletedAt !== null || live.archivedAt !== null || live.status === "error") continue;
       const now = Date.now();
       db.prepare(`UPDATE town_threads SET state='complete', updated_at=? WHERE thread_id=?`).run(now, thread.id);
       reloadRoles();
@@ -1661,7 +1662,13 @@ export default async function plugin(bb: BbPluginApi) {
         // died between the two), so retry find-or-adopt before giving up.
         const live = liveMayorByProject.get(target) as ManagedRow | undefined;
         if (live) {
-          return { threadId: live.thread_id, created: false };
+          // Verify the row against bb first: a non-terminal row can still be
+          // stale or wrong (the winner path reconciles for the same reason).
+          await reconcileThread(live, await ensureSection());
+          const reconciled = roles.get(live.thread_id);
+          if (reconciled && !["failed", "deleted", "archived", "complete"].includes(reconciled.state)) {
+            return { threadId: reconciled.thread_id, created: false };
+          }
         }
         const liveMayor = await findLiveMayorThread(target);
         if (liveMayor) {

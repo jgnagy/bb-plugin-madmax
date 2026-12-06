@@ -447,6 +447,47 @@ describe("madmax town backend", () => {
     expect(status.mayor?.threadId).toBe(again.threadId);
   });
 
+  it("does not stand a healthy replacement down for an errored old Mayor", async () => {
+    const host = await makeHost();
+    const { started, spawned } = await startTown(host);
+    const db = host.bb.storage.database();
+    // An older Mayor row that was never retired; its thread later errored.
+    const when = Date.now() - 10_000;
+    db.prepare(
+      "INSERT INTO town_threads (thread_id, role, project_id, mayor_thread_id, worker_thread_id, bead_id, tier, title, state, status, active_since, active_cycle, stall_alerted_cycle, created_at, updated_at) " +
+        "VALUES (?, 'mayor', 'proj_town', NULL, NULL, NULL, NULL, 'Mayor · MyTown', 'failed', 'error', NULL, 0, NULL, ?, ?)",
+    ).run("thr_old_errored", when, when);
+    const errored = (id: string) =>
+      makeThreadResponse({ id, status: "error", title: "Mayor · MyTown", deletedAt: null, archivedAt: null });
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      args.threadId === "thr_old_errored" || args.threadId === started.threadId
+        ? errored(args.threadId)
+        : makeThreadResponse({ id: args.threadId, status: "starting" }));
+    host.harness.inspection.sdk.stub("threads.list", () => [
+      errored("thr_old_errored"),
+      errored(started.threadId),
+    ]);
+    host.harness.inspection.sdk.stub("threads.experimental_listPluginMetadata", () => ({
+      threads: [
+        { threadId: "thr_old_errored", metadata: { role: "mayor" } },
+        { threadId: started.threadId, metadata: { role: "mayor" } },
+      ],
+    }));
+    db.prepare("UPDATE town_threads SET state='failed', status='error' WHERE thread_id=?").run(started.threadId);
+
+    const again = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    // The errored old Mayor must not count as the survivor: the replacement
+    // keeps its thread and stays the town's Mayor.
+    expect(again.created).toBe(true);
+    expect(again.threadId).not.toBe(started.threadId);
+    expect(spawned).toHaveLength(2);
+    const archives = host.harness.inspection.sdk.callsTo("threads.archive") as [{ threadId: string }][];
+    expect(archives.some((call) => call[0].threadId === again.threadId)).toBe(false);
+  });
+
   it("adopts the thread a claim holder created before recording it", async () => {
     const host = await makeHost();
     stubTownStart(host);
