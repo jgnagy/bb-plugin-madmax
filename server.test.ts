@@ -810,6 +810,51 @@ describe("madmax town backend", () => {
     expect((alert![0] as { threadId: string }).threadId).toBe(started.threadId);
   });
 
+  it("does not alert the Mayor about stale lifecycle events for an archived thread", async () => {
+    const host = await makeHost();
+    const { started, spawned } = await startTown(host);
+    await host.harness.behavior.callAgentTool(
+      "town_sling",
+      { title: "Fix checkout totals", mission: "Fix the totals." },
+      { threadId: started.threadId },
+    );
+    const polecatId = spawned[1]!;
+
+    // The thread is archived for real: one alert, and the row goes terminal.
+    const archived = await host.harness.behavior.emitThreadEvent("thread.archived", {
+      thread: makeThreadResponse({ id: polecatId, status: "idle", archivedAt: 1_700_000_000_000 }),
+    });
+    expect(archived.errors).toEqual([]);
+    // A late idle event and a duplicate archive event arrive after the
+    // thread is already terminal: both are stale and must stay quiet.
+    const idle = await host.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: polecatId, status: "idle" }),
+      lastAssistantText: "the tail of a turn that finished before the archive",
+    });
+    const duplicate = await host.harness.behavior.emitThreadEvent("thread.archived", {
+      thread: makeThreadResponse({ id: polecatId, status: "idle", archivedAt: 1_700_000_000_000 }),
+    });
+    expect(idle.errors).toEqual([]);
+    expect(duplicate.errors).toEqual([]);
+
+    // The terminal state survived the stale events, and the hall recorded
+    // the archive exactly once. (The stale transitions wrote no event of
+    // their own; the archive alert itself dedupes per active cycle.)
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      threads: { threadId: string; state: string }[];
+    };
+    expect(status.threads.find((thread) => thread.threadId === polecatId)?.state).toBe("archived");
+    const hall = (await host.harness.behavior.callRpc("townHall", null)) as {
+      events: { kind: string }[];
+    };
+    expect(hall.events.filter((event) => event.kind === "archived")).toHaveLength(1);
+
+    // The stale idle transition produced no alert of its own.
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    expect(sends.filter((args: unknown[]) =>
+      typeof args[0] === "object" && JSON.stringify(args[0]).includes("is idle."))).toHaveLength(0);
+  });
+
   it("registers and lists rigs, and refuses to double-register as new", async () => {
     const host = await makeHost();
     host.harness.inspection.sdk.stub("projects.get", (args: { projectId: string }) => ({
@@ -1085,6 +1130,28 @@ describe.skipIf(!bdAvailable)("madmax ledger (real bd)", () => {
       created: boolean;
     };
     return { host, dir, mayorId: started.threadId };
+  }
+
+  /** Poll until the predicate holds; fail the test when it never does. */
+  async function waitFor(predicate: () => boolean, what: string, timeoutMs = 60_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  /** Re-stub threads.get so one thread reads busy; every other thread idle. */
+  function stubActiveThread(host: ReturnType<typeof createFakePluginHost>, threadId: string) {
+    host.harness.inspection.sdk.stub("threads.update", () => ({ ok: true }));
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      makeThreadResponse({
+        id: args.threadId,
+        status: args.threadId === threadId ? "active" : "idle",
+        sectionId: "sec_town",
+        visibility: "visible",
+        environmentId: "env_work_1",
+      }));
   }
 
   it("the Mayor runs directly in the town checkout, never a worktree", async () => {
@@ -1571,6 +1638,126 @@ describe.skipIf(!bdAvailable)("madmax ledger (real bd)", () => {
     for (const reviewer of reviewers) {
       expect(reviewer.beadId).toBe(bead.id);
     }
+  });
+
+  it("does not alert the Mayor when a running thread's review bead was never claimed", async () => {
+    const { host, dir, mayorId } = await makeLedgerHost();
+    await host.harness.behavior.callRpc("rigAdd", { projectId: "proj_rig", forge: "gh" });
+    // Commission a PR review: the review bead is filed open and never claimed.
+    await host.harness.behavior.callAgentTool(
+      "town_pr_review",
+      { rigProjectId: "proj_rig", prNumber: 7 },
+      { threadId: mayorId },
+    );
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      threads: { threadId: string; title: string; beadId: string | null }[];
+    };
+    const reviewer = status.threads.find((thread) => thread.title.startsWith("PR review"))!;
+    expect(reviewer.beadId).toBeTruthy();
+    const bead = await bdShow(dir, reviewer.beadId!);
+    expect(bead.status).toBe("open");
+    // The reviewer thread is running: reconcile marks it active this cycle.
+    stubActiveThread(host, reviewer.threadId);
+
+    const { controller, done } = host.harness.behavior.runService("deacon");
+    await waitFor(
+      () => host.harness.inspection.logEntries.some((entry) => entry.message.includes(reviewer.beadId!)),
+      "the deacon to note the unclaimable bead",
+    );
+    controller.abort();
+    await done;
+
+    // bd refuses to heartbeat an open bead, and that is expected: no lease
+    // event, no Mayor alert — the reviewer thread keeps running.
+    const hall = (await host.harness.behavior.callRpc("townHall", null)) as { events: { kind: string }[] };
+    expect(hall.events.filter((event) => event.kind === "lease")).toEqual([]);
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    expect(sends.filter((args: unknown[]) => JSON.stringify(args[0]).includes("claim lease"))).toEqual([]);
+  });
+
+  it("still alerts the Mayor when a claimed bead is closed while its thread runs", async () => {
+    const { host, dir, mayorId } = await makeLedgerHost();
+    await host.harness.behavior.callAgentTool(
+      "town_sling",
+      { title: "Fix checkout totals", mission: "Fix the totals." },
+      { threadId: mayorId },
+    );
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      threads: { threadId: string; role: string; beadId: string | null }[];
+    };
+    const polecat = status.threads.find((thread) => thread.role !== "mayor")!;
+    expect(polecat.beadId).toBeTruthy();
+    // Close the bead behind the running thread's back.
+    await execFileAsync("bd", ["-C", dir, "close", polecat.beadId!], { timeout: 60_000 });
+    stubActiveThread(host, polecat.threadId);
+
+    const { controller, done } = host.harness.behavior.runService("deacon");
+    await waitFor(
+      () => host.harness.inspection.sdk.callsTo("threads.send").some((args: unknown[]) =>
+        JSON.stringify(args[0]).includes("claim lease")),
+      "the lease alert",
+    );
+    controller.abort();
+    await done;
+
+    const hall = (await host.harness.behavior.callRpc("townHall", null)) as { events: { kind: string }[] };
+    expect(hall.events.filter((event) => event.kind === "lease")).toHaveLength(1);
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    const alert = sends.find((args: unknown[]) => JSON.stringify(args[0]).includes("claim lease"))!;
+    expect((alert[0] as { threadId: string }).threadId).toBe(mayorId);
+  });
+
+  it("retries a transient heartbeat error before deciding the lease is lost", async () => {
+    const { host, dir, mayorId } = await makeLedgerHost();
+    await host.harness.behavior.callAgentTool(
+      "town_sling",
+      { title: "Fix checkout totals", mission: "Fix the totals." },
+      { threadId: mayorId },
+    );
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      threads: { threadId: string; role: string; beadId: string | null }[];
+    };
+    const polecat = status.threads.find((thread) => thread.role !== "mayor")!;
+    expect(polecat.beadId).toBeTruthy();
+    // The bead is claimed; the first heartbeat attempt cannot even resolve
+    // the ledger directory (a transient transport failure), then recovers.
+    const projectsBefore = host.harness.inspection.sdk.callsTo("projects.get").length;
+    let failNext = true;
+    host.harness.inspection.sdk.stub("projects.get", (args: { projectId: string }) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("transient projects.get failure");
+      }
+      return {
+        id: args.projectId,
+        name: args.projectId === "proj_rig" ? "authify" : "MyTown",
+        kind: "standard",
+        gitRemoteUrl: null,
+        createdAt: 0,
+        updatedAt: 0,
+        sources: [
+          {
+            id: "src_1", projectId: args.projectId, hostId: "host_1",
+            isDefault: true, path: dir, type: "local_path", createdAt: 0, updatedAt: 0,
+          },
+        ],
+      };
+    });
+    stubActiveThread(host, polecat.threadId);
+
+    const { controller, done } = host.harness.behavior.runService("deacon");
+    await waitFor(
+      () => host.harness.inspection.sdk.callsTo("projects.get").length >= projectsBefore + 2,
+      "the heartbeat retry",
+    );
+    controller.abort();
+    await done;
+
+    // The retry refreshed the lease: no lease event, no Mayor alert.
+    const hall = (await host.harness.behavior.callRpc("townHall", null)) as { events: { kind: string }[] };
+    expect(hall.events.filter((event) => event.kind === "lease")).toEqual([]);
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    expect(sends.filter((args: unknown[]) => JSON.stringify(args[0]).includes("claim lease"))).toEqual([]);
   });
 
   it("town_buzzard and town_imperator dispatch patrols with role briefs", async () => {

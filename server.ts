@@ -38,6 +38,9 @@ const BUSY_STATUSES = new Set(["active", "starting", "stopping", "pending"]);
 const REALTIME_CHANNEL = "town-changed";
 const BD_TIMEOUT_MS = 60_000;
 const LEDGER_CACHE_MS = 5_000;
+// A failed bead heartbeat is retried once after this backoff, so a transient
+// ledger hiccup is not mistaken for a lost claim.
+const HEARTBEAT_RETRY_DELAY_MS = 250;
 // A Mayor-spawn claim lives this long; a crashed process cannot wedge the
 // town longer than the TTL. The loser of a claim race waits this long once
 // for the holder to finish before falling back to the DB's live Mayor.
@@ -276,6 +279,7 @@ const beadSchema = z.object({
   title: z.string(),
   description: z.string().nullable().optional(),
   status: z.string(),
+  assignee: z.string().nullable().optional(),
   priority: z.union([z.number(), z.string()]).nullable().optional(),
   issue_type: z.string().nullable().optional(),
   labels: z.array(z.string()).nullable().optional(),
@@ -1258,6 +1262,45 @@ export default async function plugin(bb: BbPluginApi) {
     const stdout = await runBd([...args, "--json"]);
     const parsed: unknown = JSON.parse(stdout);
     return (Array.isArray(parsed) ? parsed : (parsed as { issues?: unknown }).issues ?? parsed) as T;
+  }
+
+  /**
+   * Heartbeat a claimed bead, retrying once after a short backoff when the
+   * first attempt fails: a heartbeat can fail transiently (ledger hiccup)
+   * without the claim being lost. Returns the first failure when both
+   * attempts failed, or null when the lease is alive.
+   */
+  async function heartbeatBead(beadId: string): Promise<Error | null> {
+    try {
+      await runBd(["heartbeat", beadId]);
+      return null;
+    } catch (error) {
+      await new Promise((resolve) => setTimeout(resolve, HEARTBEAT_RETRY_DELAY_MS));
+      try {
+        await runBd(["heartbeat", beadId]);
+        return null;
+      } catch {
+        return error instanceof Error ? error : new Error(String(error));
+      }
+    }
+  }
+
+  /**
+   * A failed heartbeat is benign when the bead carries no claim: review beads
+   * are filed open and never claimed, so bd refuses to heartbeat them and
+   * that is expected. Everything else — a claim held by someone else, a bead
+   * closed or moved out of the claimed status while its thread runs, or a
+   * lookup we cannot make — is a real lost lease.
+   */
+  async function heartbeatFailureIsBenign(beadId: string): Promise<boolean> {
+    try {
+      const found = await bdJson<Bead[]>(["show", beadId]);
+      const bead = found[0] ?? null;
+      if (!bead) return false;
+      return bead.status === "open" || !bead.assignee;
+    } catch {
+      return false;
+    }
   }
 
   async function ensureLedger(): Promise<void> {
@@ -3305,6 +3348,12 @@ export default async function plugin(bb: BbPluginApi) {
       logEvent("unarchived", `${row.role} “${row.title}” came back from the archive`, row.thread_id);
       return;
     }
+    if ((kind === "idle" || kind === "archived") && ["archived", "deleted"].includes(row.state)) {
+      // A late lifecycle event for a thread that is already terminal: the
+      // transition is stale — keep the terminal state, record nothing, and
+      // alert no one.
+      return;
+    }
     const observed = kind === "idle" ? "idle" : kind === "failed" ? "failed" : kind === "archived" ? "archived" : "deleted";
     const state = observed === "idle" && ["ready", "blocked", "complete"].includes(row.state) ? row.state : observed;
     db.prepare(`UPDATE town_threads SET state=?, status=?, active_since=NULL, updated_at=? WHERE thread_id=?`).run(
@@ -3358,19 +3407,27 @@ export default async function plugin(bb: BbPluginApi) {
           }
           // Keep claimed beads' leases alive while their polecats run; a
           // lost lease means the bead was reclaimed or closed out from
-          // under a running thread, and the Mayor should decide.
+          // under a running thread, and the Mayor should decide. A bead
+          // that was never claimed (review beads are filed open) cannot be
+          // heartbeated, and that is expected — note it quietly instead.
+          const unclaimable = new Set<string>();
           for (const row of [...roles.values()]) {
             if (row.role === "mayor" || row.state !== "active" || row.active_since === null || !row.bead_id) continue;
-            try {
-              await runBd(["heartbeat", row.bead_id]);
-            } catch (error) {
-              bb.log.warn(`Heartbeat failed for bead ${row.bead_id}: ${String(error)}`);
-              logEvent("lease", `Claim lease lost for bead ${row.bead_id} (“${row.title}”)`, row.thread_id, row.bead_id);
-              await alertMayor(row, `lease:${row.active_cycle}`, [
-                `The claim lease for bead ${row.bead_id} (“${row.title}”) could not be refreshed.`,
-                "The bead may have been reclaimed or closed while its polecat still runs. Inspect and decide: nudge, re-sling, or complete.",
-              ].join("\n")).catch(() => false);
+            const failure = await heartbeatBead(row.bead_id);
+            if (!failure) continue;
+            if (await heartbeatFailureIsBenign(row.bead_id)) {
+              if (!unclaimable.has(row.bead_id)) {
+                unclaimable.add(row.bead_id);
+                bb.log.warn(`Bead ${row.bead_id} (“${row.title}”) carries no claim; its heartbeat is skipped.`);
+              }
+              continue;
             }
+            bb.log.warn(`Heartbeat failed for bead ${row.bead_id}: ${String(failure)}`);
+            logEvent("lease", `Claim lease lost for bead ${row.bead_id} (“${row.title}”)`, row.thread_id, row.bead_id);
+            await alertMayor(row, `lease:${row.active_cycle}`, [
+              `The claim lease for bead ${row.bead_id} (“${row.title}”) could not be refreshed.`,
+              "The bead may have been reclaimed or closed while its polecat still runs. Inspect and decide: nudge, re-sling, or complete.",
+            ].join("\n")).catch(() => false);
           }
           const anyLiveMayor =
             [...roles.values()].some((row) => row.role === "mayor" && !["failed", "archived", "deleted"].includes(row.state));
