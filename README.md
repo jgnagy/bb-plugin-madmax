@@ -249,10 +249,15 @@ CI runs the typecheck and the full suite (with `bd` installed) on every
 push. The plugin API ships on disk after `npm install` at
 `node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts`.
 
-**Releases are git tags.** bb's git installer resolves `@semver:` ranges
-against `vX.Y.Z` tags — `package.json`'s version alone is not enough. To
-cut a release: bump `version` in `package.json`, commit, then
-`git tag -a vX.Y.Z -m "…"` and `git push origin vX.Y.Z`.
+**Releases are git tags**, cut by [release-please](https://github.com/googleapis/release-please)
+on every push to `main`. bb's git installer resolves `@semver:` ranges
+against `vX.Y.Z` tags — `package.json`'s version alone is not enough. The
+automation opens a release pull request that bumps `version` in
+`package.json` and updates `CHANGELOG.md`; merging that pull request creates
+the `vX.Y.Z` tag and GitHub release. The workflow uses the
+`AUTO_RELEASE_TOKEN` repository secret so the release pull request runs CI.
+Manual fallback: bump `version`, commit, `git tag -a vX.Y.Z -m "…"`, and
+`git push origin vX.Y.Z`.
 
 ## Lineage
 
