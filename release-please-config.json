@@ -2,7 +2,8 @@
   "packages": {
     ".": {
       "release-type": "node",
-      "package-name": "bb-plugin-madmax"
+      "package-name": "bb-plugin-madmax",
+      "include-component-in-tag": false
     }
   }
 }
