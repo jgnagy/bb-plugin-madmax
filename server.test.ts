@@ -9,13 +9,22 @@ import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createFakePluginHost,
   makePluginAgentConfigurationContext,
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
-import plugin, { detectGiteaCli, forgeFromRemote, looksLikeGiteaCli, parseForgePrState, parsePrUrls, type Bead } from "./server";
+import plugin, {
+  createSpawnLockStore,
+  detectGiteaCli,
+  forgeFromRemote,
+  looksLikeGiteaCli,
+  parseForgePrState,
+  parsePrUrls,
+  type Bead,
+} from "./server";
 
 const execFileAsync = promisify(execFile);
 const bdAvailable = await execFileAsync("bd", ["--version"])
@@ -46,8 +55,8 @@ interface Host {
   host: any;
 }
 
-/** Stubs the sdk for a start/sling flow and returns the spawned thread ids. */
-async function startTown(host: Host["host"]) {
+/** Stubs the sdk for a start flow without running it. Returns the spawned ids. */
+function stubTownStart(host: Host["host"]) {
   const spawned: string[] = [];
   host.harness.inspection.sdk.stub("threadSections.list", () => []);
   host.harness.inspection.sdk.stub("threadSections.create", () => ({ id: "sec_town", name: "Town" }));
@@ -63,6 +72,12 @@ async function startTown(host: Host["host"]) {
     return thread;
   });
   host.harness.inspection.sdk.stub("threads.send", () => ({ ok: true }));
+  return spawned;
+}
+
+/** Stubs the sdk for a start/sling flow and returns the spawned thread ids. */
+async function startTown(host: Host["host"]) {
+  const spawned = stubTownStart(host);
   const started = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
     threadId: string;
     created: boolean;
@@ -321,6 +336,9 @@ describe("madmax town backend", () => {
     expect(spawn.title).toBe("Mayor · MyTown");
     expect(spawn.sectionId).toBe("sec_town");
     expect(spawn.visibility).toBe("visible");
+    // The marker lets a later start find this thread in bb itself when the
+    // town records go stale.
+    expect(spawn.pluginMetadata).toEqual({ role: "mayor", town: "proj_town" });
     // Without a resolvable local source, the Mayor falls back to the
     // project's default environment.
     expect(spawn.environment).toEqual({ type: "project-default" });
@@ -345,6 +363,335 @@ describe("madmax town backend", () => {
     expect(second.created).toBe(false);
     expect(second.threadId).toBe(first.threadId);
     expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+  });
+
+  it("reports no Mayor when the configured town has none", async () => {
+    const host = await makeHost();
+    const { started } = await startTown(host);
+    // A live Mayor exists in proj_town, but the town now points elsewhere.
+    // status must not show the other project's Mayor as the town's.
+    await host.harness.behavior.setSettings({ townProject: "proj_other" });
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      townProjectId: string | null;
+      mayor: { threadId: string } | null;
+      threads: { threadId: string }[];
+    };
+    expect(status.townProjectId).toBe("proj_other");
+    expect(status.mayor).toBeNull();
+    // It is still tracked on the roster, just not as this town's Mayor.
+    expect(status.threads.some((thread) => thread.threadId === started.threadId)).toBe(true);
+  });
+
+  it("treats the later same-millisecond Mayor row as the latest", async () => {
+    const host = await makeHost();
+    await startTown(host);
+    const db = host.bb.storage.database();
+    // Drop the project/created_at index so ordering has no incidental
+    // tiebreak: only the explicit rowid DESC can pick the later insert.
+    db.exec("DROP INDEX IF EXISTS town_threads_project");
+    const at = Date.now();
+    const insert = db.prepare(
+      "INSERT INTO town_threads (thread_id, role, project_id, mayor_thread_id, worker_thread_id, bead_id, tier, title, state, status, active_since, active_cycle, stall_alerted_cycle, created_at, updated_at) " +
+        "VALUES (?, 'mayor', 'proj_town', NULL, NULL, NULL, NULL, 'Mayor · MyTown', 'idle', 'idle', NULL, 0, NULL, ?, ?)",
+    );
+    insert.run("thr_tie_first", at, at);
+    insert.run("thr_tie_second", at, at);
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      mayor: { threadId: string } | null;
+    };
+    // Identical created_at values: the later insert wins deterministically.
+    expect(status.mayor?.threadId).toBe("thr_tie_second");
+  });
+
+  it("two concurrent starts share one in-process start", async () => {
+    const host = await makeHost();
+    stubTownStart(host);
+    // Both calls race, but the second hits the in-process mayorStarts map and
+    // reuses the first decision — this is the same-process dedupe. The
+    // cross-process claim is covered separately against the spawn_locks table.
+    const [first, second] = (await Promise.all([
+      host.harness.behavior.callRpc("start", { projectId: "proj_town" }),
+      host.harness.behavior.callRpc("start", { projectId: "proj_town" }),
+    ])) as [{ threadId: string; created: boolean }, { threadId: string; created: boolean }];
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    expect(first.threadId).toBe(second.threadId);
+    expect(first.created).toBe(true);
+    expect(second.created).toBe(true);
+  });
+
+  it("serializes the spawn claim across two database connections", async () => {
+    const host = await makeHost();
+    const path = host.bb.storage.database().name;
+    const firstDb = new Database(path);
+    const secondDb = new Database(path);
+    try {
+      const key = "mayor_spawn_lock:proj_town";
+      const first = createSpawnLockStore(firstDb, key);
+      const second = createSpawnLockStore(secondDb, key);
+      expect(first.tryClaim("first-instance")).toBe(true);
+      expect(second.tryClaim("second-instance")).toBe(false);
+      // Let the first claim expire, then let a sibling — same pid, different
+      // token — retake it.
+      firstDb.prepare("UPDATE spawn_locks SET expires_at=? WHERE key=?").run(Date.now() - 1, key);
+      expect(second.tryClaim("second-instance", Date.now())).toBe(true);
+      // The original holder must not refresh or delete the sibling's claim.
+      first.refresh("first-instance");
+      first.release("first-instance");
+      const held = secondDb.prepare("SELECT token FROM spawn_locks WHERE key=?").get(key) as { token: string };
+      expect(held.token).toBe("second-instance");
+      second.release("second-instance");
+      expect(secondDb.prepare("SELECT * FROM spawn_locks WHERE key=?").get(key)).toBeUndefined();
+    } finally {
+      firstDb.close();
+      secondDb.close();
+    }
+  });
+
+  it("replaces a Mayor whose thread failed instead of adopting it forever", async () => {
+    const host = await makeHost();
+    const { started, spawned } = await startTown(host);
+    // bb still lists the old thread as a live, non-archived Mayor — but it
+    // errored. The lookup must treat it as failed and spawn a replacement.
+    const failed = makeThreadResponse({
+      id: started.threadId,
+      status: "error",
+      title: "Mayor · MyTown",
+      deletedAt: null,
+      archivedAt: null,
+    });
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      args.threadId === started.threadId
+        ? failed
+        : makeThreadResponse({ id: args.threadId, status: "starting" }));
+    host.harness.inspection.sdk.stub("threads.list", () => [failed]);
+    host.harness.inspection.sdk.stub("threads.experimental_listPluginMetadata", () => ({
+      threads: [{ threadId: started.threadId, metadata: { role: "mayor", town: "proj_town" } }],
+    }));
+    host.bb.storage.database()
+      .prepare("UPDATE town_threads SET state='failed', status='error' WHERE thread_id=?")
+      .run(started.threadId);
+
+    const again = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    expect(again.created).toBe(true);
+    expect(again.threadId).not.toBe(started.threadId);
+    expect(spawned).toHaveLength(2);
+    expect(spawned[1]).toBe(again.threadId);
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      mayor: { threadId: string } | null;
+    };
+    expect(status.mayor?.threadId).toBe(again.threadId);
+  });
+
+  it("does not stand a healthy replacement down for an errored old Mayor", async () => {
+    const host = await makeHost();
+    const { started, spawned } = await startTown(host);
+    const db = host.bb.storage.database();
+    // An older Mayor row that was never retired; its thread later errored.
+    const when = Date.now() - 10_000;
+    db.prepare(
+      "INSERT INTO town_threads (thread_id, role, project_id, mayor_thread_id, worker_thread_id, bead_id, tier, title, state, status, active_since, active_cycle, stall_alerted_cycle, created_at, updated_at) " +
+        "VALUES (?, 'mayor', 'proj_town', NULL, NULL, NULL, NULL, 'Mayor · MyTown', 'failed', 'error', NULL, 0, NULL, ?, ?)",
+    ).run("thr_old_errored", when, when);
+    const errored = (id: string) =>
+      makeThreadResponse({ id, status: "error", title: "Mayor · MyTown", deletedAt: null, archivedAt: null });
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      args.threadId === "thr_old_errored" || args.threadId === started.threadId
+        ? errored(args.threadId)
+        : makeThreadResponse({ id: args.threadId, status: "starting" }));
+    host.harness.inspection.sdk.stub("threads.list", () => [
+      errored("thr_old_errored"),
+      errored(started.threadId),
+    ]);
+    host.harness.inspection.sdk.stub("threads.experimental_listPluginMetadata", () => ({
+      threads: [
+        { threadId: "thr_old_errored", metadata: { role: "mayor" } },
+        { threadId: started.threadId, metadata: { role: "mayor" } },
+      ],
+    }));
+    db.prepare("UPDATE town_threads SET state='failed', status='error' WHERE thread_id=?").run(started.threadId);
+
+    const again = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    // The errored old Mayor must not count as the survivor: the replacement
+    // keeps its thread and stays the town's Mayor.
+    expect(again.created).toBe(true);
+    expect(again.threadId).not.toBe(started.threadId);
+    expect(spawned).toHaveLength(2);
+    const archives = host.harness.inspection.sdk.callsTo("threads.archive") as [{ threadId: string }][];
+    expect(archives.some((call) => call[0].threadId === again.threadId)).toBe(false);
+  });
+
+  it("adopts the thread a claim holder created before recording it", async () => {
+    const host = await makeHost();
+    stubTownStart(host);
+    const holderId = "thr_holder_mayor";
+    host.harness.inspection.sdk.stub("threads.list", () => [
+      makeThreadResponse({ id: holderId, status: "idle", title: "Mayor · MyTown" }),
+    ]);
+    host.harness.inspection.sdk.stub("threads.experimental_listPluginMetadata", () => ({
+      threads: [{ threadId: holderId, metadata: { role: "mayor", town: "proj_town" } }],
+    }));
+    // Another process claimed the spawn and has created the thread, but has
+    // not written its town_threads row yet. Losing the claim must adopt that
+    // thread rather than fail the start.
+    host.bb.storage.database()
+      .prepare("INSERT INTO spawn_locks (key, pid, token, claimed_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+      .run("mayor_spawn_lock:proj_town", process.pid + 4242, "holder-instance", Date.now(), Date.now() + 60_000);
+
+    const again = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    expect(again.created).toBe(false);
+    expect(again.threadId).toBe(holderId);
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      mayor: { threadId: string } | null;
+    };
+    expect(status.mayor?.threadId).toBe(holderId);
+  });
+
+  it("falls through a claim-loser row that reconcile marks failed and adopts a live Mayor", async () => {
+    const host = await makeHost();
+    const { started } = await startTown(host);
+    const unrecordedId = "thr_unrecorded_live_mayor";
+    // The recorded Mayor's bb thread has errored, while a newer Mayor thread
+    // exists in bb with no town_threads row. Reconcile must retire the stale
+    // row and the loser must adopt the live thread, not return the failed row.
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      args.threadId === started.threadId
+        ? makeThreadResponse({ id: args.threadId, status: "error", deletedAt: null, archivedAt: null })
+        : makeThreadResponse({ id: args.threadId, status: "idle", deletedAt: null, archivedAt: null }));
+    host.harness.inspection.sdk.stub("threads.list", () => [
+      makeThreadResponse({ id: started.threadId, status: "error", deletedAt: null, archivedAt: null }),
+      makeThreadResponse({ id: unrecordedId, status: "idle", deletedAt: null, archivedAt: null }),
+    ]);
+    host.harness.inspection.sdk.stub("threads.experimental_listPluginMetadata", () => ({
+      threads: [
+        { threadId: started.threadId, metadata: { role: "mayor", town: "proj_town" } },
+        { threadId: unrecordedId, metadata: { role: "mayor", town: "proj_town" } },
+      ],
+    }));
+    host.bb.storage.database()
+      .prepare("INSERT INTO spawn_locks (key, pid, token, claimed_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+      .run("mayor_spawn_lock:proj_town", process.pid + 4242, "holder-instance", Date.now(), Date.now() + 60_000);
+
+    const again = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    expect(again.created).toBe(false);
+    expect(again.threadId).toBe(unrecordedId);
+    // Only the first start's spawn; the loser adopted instead of spawning.
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    // The stale row was reconciled to failed before the fall-through.
+    const stale = host.bb.storage.database()
+      .prepare("SELECT state FROM town_threads WHERE thread_id=?")
+      .get(started.threadId) as { state: string };
+    expect(stale.state).toBe("failed");
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      mayor: { threadId: string } | null;
+    };
+    expect(status.mayor?.threadId).toBe(unrecordedId);
+  });
+
+  it("a fresh claim from another process blocks the spawn and reuses the live Mayor", async () => {
+    const host = await makeHost();
+    const { started } = await startTown(host);
+    // Another bb process claims the spawn right now — the daemon-restart /
+    // config-write reload race. This process must not spawn alongside it.
+    const db = host.bb.storage.database();
+    db.prepare("INSERT INTO spawn_locks (key, pid, claimed_at, expires_at) VALUES (?, ?, ?, ?)")
+      .run("mayor_spawn_lock:proj_town", process.pid + 4242, Date.now(), Date.now() + 60_000);
+    const again = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    expect(again.created).toBe(false);
+    expect(again.threadId).toBe(started.threadId);
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    // The holder's claim is untouched — this process did not release it.
+    const claim = db.prepare("SELECT pid FROM spawn_locks WHERE key=?").get("mayor_spawn_lock:proj_town") as { pid: number };
+    expect(claim.pid).toBe(process.pid + 4242);
+  });
+
+  it("refuses to spawn alongside a claim holder when no Mayor row exists yet", async () => {
+    const host = await makeHost();
+    stubTownStart(host);
+    const db = host.bb.storage.database();
+    db.prepare("INSERT INTO spawn_locks (key, pid, claimed_at, expires_at) VALUES (?, ?, ?, ?)")
+      .run("mayor_spawn_lock:proj_town", process.pid + 4242, Date.now(), Date.now() + 60_000);
+    // Nothing to reuse: the other process holds the claim and no Mayor is
+    // recorded yet, so this process declines rather than spawn a duplicate.
+    await expect(
+      host.harness.behavior.callRpc("start", { projectId: "proj_town" }),
+    ).rejects.toThrow(/already starting the Mayor/);
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+  });
+
+  it("a stale claim does not block a legitimate spawn", async () => {
+    const host = await makeHost();
+    stubTownStart(host);
+    // A crashed process left its claim behind, long expired.
+    const db = host.bb.storage.database();
+    db.prepare("INSERT INTO spawn_locks (key, pid, claimed_at, expires_at) VALUES (?, ?, ?, ?)")
+      .run("mayor_spawn_lock:proj_town", process.pid + 4242, Date.now() - 120_000, Date.now() - 60_000);
+    const started = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    expect(started.created).toBe(true);
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    // The claim was retaken for this process and released once the spawn
+    // finished — an expired row never wedges the town.
+    expect(db.prepare("SELECT * FROM spawn_locks WHERE key=?").get("mayor_spawn_lock:proj_town")).toBeUndefined();
+  });
+
+  it("adopts a live Mayor that bb knows about but town_threads lost", async () => {
+    const host = await makeHost();
+    const { started } = await startTown(host);
+    // The town DB lost the Mayor's row (a crash between spawn and record).
+    // bb still has the thread, tagged as the Mayor — adopt it, never respawn.
+    host.bb.storage.database().prepare("DELETE FROM town_threads WHERE thread_id=?").run(started.threadId);
+    host.harness.inspection.sdk.stub("threads.list", () => [
+      makeThreadResponse({
+        id: started.threadId,
+        status: "idle",
+        title: "Mayor · MyTown",
+        deletedAt: null,
+        archivedAt: null,
+      }),
+    ]);
+    host.harness.inspection.sdk.stub("threads.experimental_listPluginMetadata", () => ({
+      threads: [{ threadId: started.threadId, metadata: { role: "mayor", town: "proj_town" } }],
+    }));
+    const listsBefore = host.harness.inspection.sdk.callsTo("threads.list").length;
+    const again = (await host.harness.behavior.callRpc("start", { projectId: "proj_town" })) as {
+      threadId: string;
+      created: boolean;
+    };
+    expect(again.created).toBe(false);
+    expect(again.threadId).toBe(started.threadId);
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    // The adoption lookup asked bb for this plugin's live threads in the town
+    // project. Read the calls made after the first start, not a stale one.
+    const lists = host.harness.inspection.sdk
+      .callsTo("threads.list")
+      .slice(listsBefore) as [{ projectId?: string; archived?: boolean; originPluginId?: string }][];
+    expect(lists.length).toBeGreaterThan(0);
+    for (const call of lists) {
+      expect(call[0]).toMatchObject({ projectId: "proj_town", archived: false, originPluginId: "madmax" });
+    }
+    // The row is back and the Mayor is live again on the roster.
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      mayor: { threadId: string } | null;
+    };
+    expect(status.mayor?.threadId).toBe(started.threadId);
   });
 
   it("gates the Mayor's tools and skill by role", async () => {
@@ -1754,13 +2101,15 @@ describe.skipIf(!bdAvailable)("madmax ledger (real bd)", () => {
     const archives = host.harness.inspection.sdk.callsTo("threads.archive") as [{ threadId: string }][];
     expect(archives.some((call) => call[0].threadId === spawnedDup)).toBe(true);
     expect(archives.some((call) => call[0].threadId === mayorId)).toBe(false);
-    // The survivor was nudged to stand the duplicate down.
+    // The stand-down is silent for the survivor: no user-visible message —
+    // it fired on every config-write reload and the survivor needs no action
+    // — but the town feed keeps the record.
     const sends = host.harness.inspection.sdk.callsTo("threads.send") as [{ threadId: string; input?: unknown }][];
-    expect(
-      sends.some(
-        (call) => call[0].threadId === mayorId && JSON.stringify(call[0].input ?? null).includes("standing down"),
-      ),
-    ).toBe(true);
+    expect(sends.some((call) => call[0].threadId === mayorId)).toBe(false);
+    const events = host.bb.storage.database()
+      .prepare("SELECT kind, message FROM town_events WHERE message LIKE '%stood down%'")
+      .all() as { kind: string; message: string }[];
+    expect(events.some((event) => event.kind === "mayor")).toBe(true);
   });
 
 });
