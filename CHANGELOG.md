@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.1](https://github.com/jgnagy/bb-plugin-madmax/compare/v0.8.0...v0.8.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* classify heartbeat failures before alerting; drop stale lifecycle alerts ([ff093fe](https://github.com/jgnagy/bb-plugin-madmax/commit/ff093fe13ec9a509501dba6a36b73e604aa78e09))
+* classify heartbeat failures before alerting; drop stale lifecycle alerts ([0091fff](https://github.com/jgnagy/bb-plugin-madmax/commit/0091fff4145455987949fa77f4720e65b210fedc))
+* make the reviewer persona example stack-aware ([f8d2657](https://github.com/jgnagy/bb-plugin-madmax/commit/f8d2657e739d8c82dc9acdb20a366036c00b74ba))
+* make the reviewer persona example stack-aware ([c00c46b](https://github.com/jgnagy/bb-plugin-madmax/commit/c00c46bb645b8adf052390155f04ac2e27f728a9))
+
 ## [0.8.0](https://github.com/jgnagy/bb-plugin-madmax/compare/bb-plugin-madmax-v0.7.0...bb-plugin-madmax-v0.8.0) (2026-12-07)
 
 
