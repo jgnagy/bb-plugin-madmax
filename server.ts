@@ -331,7 +331,7 @@ const createRigParams = z.object({
 
 const reviewSpecParams = {
   mode: z.enum(["lite", "full"]).optional().describe("lite: one reviewer covers all criteria. full: one reviewer per criterion (lens)."),
-  persona: z.string().trim().max(500).optional().describe("Review persona, e.g. 'a seasoned, high-level Elixir/Phoenix software engineer'."),
+  persona: z.string().trim().max(500).optional().describe("Review persona for this repository's stack, e.g. 'a senior Ruby engineer with Kubernetes controller experience'."),
   criteria: z.array(z.string().trim().min(1).max(100)).max(10).optional().describe("What to assess; defaults to security, maintainability, performance, quality."),
 };
 
