@@ -2571,9 +2571,12 @@ describe("worker controls (townNudge / townInterrupt / townEnd)", () => {
 
 describe("polecat_report schema", () => {
   it("exports a top-level object JSON schema for provider tool validation", () => {
-    const schema = z.toJSONSchema(reportParams) as { type?: string; anyOf?: unknown };
+    // Pin the artifact providers see: the SDK serializes tool input schemas.
+    const schema = z.toJSONSchema(reportParams, { io: "input" }) as Record<string, unknown>;
     expect(schema.type).toBe("object");
     expect(schema.anyOf).toBeUndefined();
+    expect(schema.oneOf).toBeUndefined();
+    expect(schema.allOf).toBeUndefined();
   });
 
   it("enforces ready and blocked rules at runtime", () => {
