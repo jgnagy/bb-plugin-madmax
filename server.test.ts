@@ -1215,7 +1215,93 @@ describe("madmax town backend", () => {
         { state: "ready", result: "Done.", images: [loop] },
         { threadId: polecatId },
       ),
-    ).rejects.toThrow(/could not be read/);
+    ).rejects.toThrow(/could not be read \(ELOOP\)/);
+  });
+
+  it("enforces the attachment count and total caps at delivery", async () => {
+    const { host, mayorId } = await startTownWithPolecat();
+    const { dir } = await makeEvidenceFiles();
+    const { openSync, closeSync, ftruncateSync, writeFileSync } = await import("node:fs");
+    // A corrupt row may carry more blocks than any report can: 21 small
+    // pictures (cap: 20) and five sparse 25 MiB pictures (125 MiB > 100 MiB
+    // total). Both must deliver text plus only what the caps allow.
+    const many: string[] = [];
+    for (let index = 0; index < 21; index += 1) {
+      const path = join(dir, `many-${index}.png`);
+      writeFileSync(path, "x");
+      many.push(path);
+    }
+    const big: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const path = join(dir, `big-${index}.png`);
+      const handle = openSync(path, "w");
+      try {
+        ftruncateSync(handle, 25 * 1024 * 1024);
+      } finally {
+        closeSync(handle);
+      }
+      big.push(path);
+    }
+    const db = new Database(host.bb.storage.database().name);
+    try {
+      const insert = db.prepare(
+        `INSERT INTO alert_outbox (dedupe_key, target_thread_id, source_thread_id, message, attachments, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      insert.run(
+        "count:1",
+        mayorId,
+        mayorId,
+        "Alert with too many attachments",
+        JSON.stringify(many.map((path) => ({ type: "localImage", path }))),
+        Date.now(),
+      );
+      insert.run(
+        "total:1",
+        mayorId,
+        mayorId,
+        "Alert with attachments over the total",
+        JSON.stringify(big.map((path) => ({ type: "localImage", path }))),
+        Date.now(),
+      );
+    } finally {
+      db.close();
+    }
+
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      makeThreadResponse({ id: args.threadId, status: "idle" }));
+    host.harness.inspection.sdk.stub("threads.update", () => ({ ok: true }));
+    const { controller, done } = host.harness.behavior.runService("deacon");
+    try {
+      await waitForCall(
+        () => {
+          const sent = host.harness.inspection.sdk.callsTo("threads.send").map((args: unknown[]) => JSON.stringify(args[0]));
+          return (
+            sent.some((payload) => payload.includes("Alert with too many attachments")) &&
+            sent.some((payload) => payload.includes("Alert with attachments over the total"))
+          );
+        },
+        "both capped alerts",
+      );
+    } finally {
+      controller.abort();
+      await done;
+    }
+
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    const countAlert = sends.find((args: unknown[]) => JSON.stringify(args[0]).includes("Alert with too many attachments"))!;
+    const countInput = (countAlert[0] as { input: { type: string }[] }).input;
+    expect(countInput.filter((block) => block.type === "localImage")).toHaveLength(20);
+    const totalAlert = sends.find((args: unknown[]) =>
+      JSON.stringify(args[0]).includes("Alert with attachments over the total"),
+    )!;
+    const totalInput = (totalAlert[0] as { input: { type: string }[] }).input;
+    expect(totalInput.filter((block) => block.type === "localImage")).toHaveLength(4);
+    const warnings = host.harness.inspection.logEntries
+      .map((entry: { message: string }) => entry.message)
+      .join("\n");
+    expect(warnings).toContain("already carries 20 attachments");
+    expect(warnings).toContain(`would exceed the ${100 * 1024 * 1024} byte total`);
   });
 
   it("rejects bad report attachment paths before changing town state", async () => {
@@ -1435,7 +1521,8 @@ describe("madmax town backend", () => {
         mayorId,
         "Alert with an unknown attachment block",
         JSON.stringify([
-          { type: "localFile", path: image, name: "after.png" },
+          // A spoofed stored name must not survive: delivery re-derives it.
+          { type: "localFile", path: image, name: "../../spoofed.png" },
           { type: "webImage", url: "https://example.com/x.png" },
         ]),
         Date.now(),

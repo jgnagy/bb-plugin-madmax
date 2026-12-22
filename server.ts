@@ -36,6 +36,9 @@ const MAX_ALERT_LENGTH = 3_000;
 const MAX_RESULT_LENGTH = 8_000;
 // Per-field cap on report attachments (images and other files each).
 const MAX_REPORT_ATTACHMENTS = 10;
+// The most blocks one report can carry after cross-field dedupe; delivery
+// re-enforces it so a corrupt or legacy outbox row cannot exceed it.
+const MAX_REPORT_ATTACHMENT_BLOCKS = 2 * MAX_REPORT_ATTACHMENTS;
 // Per-file byte cap on report attachments, so one oversized file cannot
 // stall message delivery or bloat the outbox indefinitely.
 const MAX_REPORT_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -434,12 +437,12 @@ function parseStoredAttachments(
       return;
     }
     if (candidate.type === "localFile" && typeof candidate.path === "string" && candidate.path) {
-      const name =
-        typeof candidate.name === "string" && candidate.name ? candidate.name : basename(candidate.path);
+      // The stored name is never trusted; the delivered name is always
+      // re-derived from the path.
       blocks.push({
         type: "localFile",
         path: candidate.path,
-        name,
+        name: basename(candidate.path),
         ...(typeof candidate.sizeBytes === "number" && Number.isFinite(candidate.sizeBytes)
           ? { sizeBytes: candidate.sizeBytes }
           : {}),
@@ -2446,28 +2449,44 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         // Evidence can change between enqueue and delivery — temp cleanup,
         // archived worktree, a file replaced, grown, or turned into a
-        // symlink — so re-enforce the delivery rules here and skip anything
-        // no longer deliverable rather than fail every retry; the alert text
-        // always goes out.
+        // symlink — and a stored row may carry more blocks than any report
+        // may. Re-enforce every delivery rule here against live data and
+        // skip anything no longer deliverable rather than fail every retry;
+        // the alert text always goes out.
+        let deliveredCount = 0;
+        let deliveredBytes = 0;
         const stored = parseStoredAttachments(key, alert.attachments, (message) => bb.log.warn(message)).filter(
           (block) => {
             const skip = (reason: string) => {
               bb.log.warn(`Alert ${key} attachment (${block.path}) ${reason}; skipping it.`);
               return false;
             };
+            if (deliveredCount >= MAX_REPORT_ATTACHMENT_BLOCKS) {
+              return skip(`the alert already carries ${MAX_REPORT_ATTACHMENT_BLOCKS} attachments`);
+            }
             if (!isAbsolute(block.path)) return skip("is not an absolute path");
             let stats;
             try {
               stats = statSync(block.path);
-            } catch {
-              return skip("is missing");
+            } catch (error) {
+              const code = (error as { code?: string }).code;
+              return skip(
+                code && code !== "ENOENT" ? `could not be read (${code})` : "is missing",
+              );
             }
             if (!stats.isFile()) return skip("is not a regular file");
             if (stats.size > MAX_REPORT_ATTACHMENT_BYTES) {
               return skip(`is ${stats.size} bytes, over the ${MAX_REPORT_ATTACHMENT_BYTES} byte limit`);
             }
+            if (deliveredBytes + stats.size > MAX_REPORT_ATTACHMENT_TOTAL_BYTES) {
+              return skip(
+                `${stats.size} more bytes would exceed the ${MAX_REPORT_ATTACHMENT_TOTAL_BYTES} byte total`,
+              );
+            }
             // The stored size may be stale; the live size is what ships.
             if (block.type === "localFile" && block.sizeBytes !== undefined) block.sizeBytes = stats.size;
+            deliveredCount += 1;
+            deliveredBytes += stats.size;
             return true;
           },
         );
