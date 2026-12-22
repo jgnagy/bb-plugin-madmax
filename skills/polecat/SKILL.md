@@ -56,11 +56,11 @@ memory, so say everything worth keeping in the report itself.
   absolute paths through `polecat_report`: `images` for pictures,
   `attachments` for other files (logs, diffs). They are attached to the
   report message the Mayor (or the polecat that commissioned your review)
-  receives, up to 10 files per field, 25 MiB each. Paths must be absolute
-  and exist on this host. Attach only files that are evidence for this
-  task — never anything sensitive. Pull/merge request descriptions do not
-  inherit these attachments: host images separately if the PR itself
-  should show them.
+  receives, up to 10 files per field, 25 MiB each and 100 MiB combined.
+  Paths must be absolute and exist on this host. Attach only files that
+  are evidence for this task — never anything sensitive. Pull/merge
+  request descriptions do not inherit these attachments: host images
+  separately if the PR itself should show them.
 - If your brief authorizes opening a PR: when you open it, put the full PR
   URL in your report. The town watches it — when the forge reports it
   merged, the bead closes and your thread is marked complete automatically.

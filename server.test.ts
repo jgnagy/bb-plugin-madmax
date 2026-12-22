@@ -1173,6 +1173,51 @@ describe("madmax town backend", () => {
     ).rejects.toThrow(new RegExp(`attachments: "${escapeRegExp(big)}" is ${25 * 1024 * 1024 + 1} bytes`));
   });
 
+  it("rejects attachments whose combined size exceeds the total limit", async () => {
+    const { host, polecatId } = await startTownWithPolecat();
+    const { dir } = await makeEvidenceFiles();
+    const { openSync, closeSync, ftruncateSync, writeFileSync } = await import("node:fs");
+    // Four sparse 25 MiB pictures plus one small log: over the 100 MiB
+    // combined cap without writing real bytes to disk.
+    const images: string[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      const path = join(dir, `shot-${index}.png`);
+      const handle = openSync(path, "w");
+      try {
+        ftruncateSync(handle, 25 * 1024 * 1024);
+      } finally {
+        closeSync(handle);
+      }
+      images.push(path);
+    }
+    const log = join(dir, "tiny.log");
+    writeFileSync(log, "x");
+
+    await expect(
+      host.harness.behavior.callAgentTool(
+        "polecat_report",
+        { state: "ready", result: "Done.", images, attachments: [log] },
+        { threadId: polecatId },
+      ),
+    ).rejects.toThrow(/combined images\+attachments limit is 104857600 bytes/);
+  });
+
+  it("names the underlying stat error instead of calling an unreadable path missing", async () => {
+    const { host, polecatId } = await startTownWithPolecat();
+    const { dir } = await makeEvidenceFiles();
+    const loop = join(dir, "loop");
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync(loop, loop); // a symlink that points at itself
+
+    await expect(
+      host.harness.behavior.callAgentTool(
+        "polecat_report",
+        { state: "ready", result: "Done.", images: [loop] },
+        { threadId: polecatId },
+      ),
+    ).rejects.toThrow(/could not be read/);
+  });
+
   it("rejects bad report attachment paths before changing town state", async () => {
     const { host, polecatId } = await startTownWithPolecat();
     const { dir, image } = await makeEvidenceFiles();
@@ -1264,8 +1309,17 @@ describe("madmax town backend", () => {
       db.close();
     }
 
-    // The deacon's retry loop delivers the queued alert — attachments and all.
+    // The deacon's retry loop delivers the queued alert — attachments and
+    // all. The evidence grew a little after it was queued, so the delivered
+    // block must carry the live size, not the stale stored one.
     failSend = false;
+    const { openSync, closeSync, ftruncateSync } = await import("node:fs");
+    const growHandle = openSync(log, "r+");
+    try {
+      ftruncateSync(growHandle, 200);
+    } finally {
+      closeSync(growHandle);
+    }
     host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
       makeThreadResponse({ id: args.threadId, status: "idle" }));
     host.harness.inspection.sdk.stub("threads.update", () => ({ ok: true }));
@@ -1286,6 +1340,17 @@ describe("madmax town backend", () => {
       controller.abort();
       await done;
     }
+
+    // callsTo also records the failed first attempt; the redelivery is the
+    // last send carrying the report text.
+    const redelivered = host.harness.inspection.sdk
+      .callsTo("threads.send")
+      .filter((args: unknown[]) => JSON.stringify(args[0]).includes("Polecat report"))
+      .at(-1)!;
+    const fileBlock = (redelivered[0] as { input: unknown[] }).input.find(
+      (block) => (block as { type?: string }).type === "localFile",
+    );
+    expect(fileBlock).toMatchObject({ type: "localFile", path: log, name: "run.log", sizeBytes: 200 });
 
     const retry = new Database(host.bb.storage.database().name);
     try {
@@ -1375,6 +1440,14 @@ describe("madmax town backend", () => {
         ]),
         Date.now(),
       );
+      insert.run(
+        "relative:1",
+        mayorId,
+        mayorId,
+        "Alert with a relative attachment path",
+        JSON.stringify([{ type: "localImage", path: "evidence/after.png" }]),
+        Date.now(),
+      );
     } finally {
       db.close();
     }
@@ -1389,10 +1462,11 @@ describe("madmax town backend", () => {
           const sent = host.harness.inspection.sdk.callsTo("threads.send").map((args: unknown[]) => JSON.stringify(args[0]));
           return (
             sent.some((payload) => payload.includes("Alert with a vanished attachment")) &&
-            sent.some((payload) => payload.includes("Alert with an unknown attachment block"))
+            sent.some((payload) => payload.includes("Alert with an unknown attachment block")) &&
+            sent.some((payload) => payload.includes("Alert with a relative attachment path"))
           );
         },
-        "both degraded alerts",
+        "all degraded alerts",
       );
     } finally {
       controller.abort();
@@ -1414,11 +1488,75 @@ describe("madmax town backend", () => {
       expect.objectContaining({ type: "text" }),
       { type: "localFile", path: image, name: "after.png" },
     ]);
+    const relativeAlert = sends.find((args: unknown[]) =>
+      JSON.stringify(args[0]).includes("Alert with a relative attachment path"),
+    )!;
+    expect((relativeAlert[0] as { input: unknown[] }).input).toHaveLength(1);
     const warnings = host.harness.inspection.logEntries
       .map((entry: { message: string }) => entry.message)
       .join("\n");
-    expect(warnings).toContain(`missing attachment (${vanished})`);
+    expect(warnings).toContain(`(${vanished}) is missing`);
     expect(warnings).toContain("not a recognized block");
+    expect(warnings).toContain("is not an absolute path");
+  });
+
+  it("skips a queued attachment that grew past the size limit before redelivery", async () => {
+    const { host, mayorId } = await startTownWithPolecat();
+    const { dir } = await makeEvidenceFiles();
+    const grown = join(dir, "grown.log");
+    const { writeFileSync, openSync, closeSync, ftruncateSync } = await import("node:fs");
+    writeFileSync(grown, "small log\n");
+    const db = new Database(host.bb.storage.database().name);
+    try {
+      db.prepare(
+        `INSERT INTO alert_outbox (dedupe_key, target_thread_id, source_thread_id, message, attachments, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "grown:1",
+        mayorId,
+        mayorId,
+        "Alert whose attachment outgrew the limit",
+        JSON.stringify([{ type: "localFile", path: grown, name: "grown.log", sizeBytes: 11 }]),
+        Date.now(),
+      );
+    } finally {
+      db.close();
+    }
+    // The file grows past the per-file cap after it was queued.
+    const handle = openSync(grown, "r+");
+    try {
+      ftruncateSync(handle, 25 * 1024 * 1024 + 1);
+    } finally {
+      closeSync(handle);
+    }
+
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      makeThreadResponse({ id: args.threadId, status: "idle" }));
+    host.harness.inspection.sdk.stub("threads.update", () => ({ ok: true }));
+    const { controller, done } = host.harness.behavior.runService("deacon");
+    try {
+      await waitForCall(
+        () =>
+          host.harness.inspection.sdk.callsTo("threads.send").some((args: unknown[]) =>
+            JSON.stringify(args[0]).includes("Alert whose attachment outgrew the limit"),
+          ),
+        "the grown-attachment alert",
+      );
+    } finally {
+      controller.abort();
+      await done;
+    }
+
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    const alert = sends.find((args: unknown[]) =>
+      JSON.stringify(args[0]).includes("Alert whose attachment outgrew the limit"),
+    )!;
+    expect((alert[0] as { input: unknown[] }).input).toHaveLength(1);
+    expect(
+      host.harness.inspection.logEntries.some((entry: { message: string }) =>
+        entry.message.includes(`over the ${25 * 1024 * 1024} byte limit`),
+      ),
+    ).toBe(true);
   });
 });
 

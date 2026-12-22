@@ -39,6 +39,8 @@ const MAX_REPORT_ATTACHMENTS = 10;
 // Per-file byte cap on report attachments, so one oversized file cannot
 // stall message delivery or bloat the outbox indefinitely.
 const MAX_REPORT_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+// Combined byte cap across both report attachment fields.
+const MAX_REPORT_ATTACHMENT_TOTAL_BYTES = 100 * 1024 * 1024;
 const BUSY_STATUSES = new Set(["active", "starting", "stopping", "pending"]);
 const REALTIME_CHANNEL = "town-changed";
 const BD_TIMEOUT_MS = 60_000;
@@ -263,14 +265,14 @@ const reportImagePaths = z
   .max(MAX_REPORT_ATTACHMENTS)
   .optional()
   .describe(
-    "Absolute local file paths of pictures to attach to this report (for example before/after screenshots), up to 10 files of 25 MiB each. Each is delivered as an image in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
+    "Absolute local file paths of pictures to attach to this report (for example before/after screenshots), up to 10 files of 25 MiB each; images and attachments together may total 100 MiB. Each is delivered as an image in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
   );
 const reportAttachmentPaths = z
   .array(z.string().trim().min(1).max(2_000))
   .max(MAX_REPORT_ATTACHMENTS)
   .optional()
   .describe(
-    "Absolute local file paths of other files to attach to this report (for example logs or diffs), up to 10 files of 25 MiB each. Each is delivered as a file in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
+    "Absolute local file paths of other files to attach to this report (for example logs or diffs), up to 10 files of 25 MiB each; images and attachments together may total 100 MiB. Each is delivered as a file in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
   );
 
 const optionalReport = z.object({
@@ -361,8 +363,13 @@ function validateAttachmentPaths(field: "images" | "attachments", paths: string[
     let stats;
     try {
       stats = statSync(path);
-    } catch {
-      throw new Error(`polecat_report ${field}: "${path}" does not exist on this host.`);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      throw new Error(
+        code === "ENOENT"
+          ? `polecat_report ${field}: "${path}" does not exist on this host.`
+          : `polecat_report ${field}: "${path}" could not be read (${code ?? "unreadable"}).`,
+      );
     }
     if (!stats.isFile()) {
       throw new Error(`polecat_report ${field}: "${path}" is not a regular file.`);
@@ -2437,17 +2444,31 @@ export default async function plugin(bb: BbPluginApi) {
       const alert = db.prepare<[string]>(`SELECT * FROM alert_outbox WHERE dedupe_key=?`).get(key) as AlertRow | undefined;
       if (!alert || alert.delivered_at !== null) return true;
       try {
-        // Evidence can vanish between enqueue and delivery (temp cleanup,
-        // archived worktree): skip vanished files rather than fail every
-        // retry; the alert text always goes out.
+        // Evidence can change between enqueue and delivery — temp cleanup,
+        // archived worktree, a file replaced, grown, or turned into a
+        // symlink — so re-enforce the delivery rules here and skip anything
+        // no longer deliverable rather than fail every retry; the alert text
+        // always goes out.
         const stored = parseStoredAttachments(key, alert.attachments, (message) => bb.log.warn(message)).filter(
           (block) => {
-            try {
-              return statSync(block.path).isFile();
-            } catch {
-              bb.log.warn(`Alert ${key} references a missing attachment (${block.path}); skipping it.`);
+            const skip = (reason: string) => {
+              bb.log.warn(`Alert ${key} attachment (${block.path}) ${reason}; skipping it.`);
               return false;
+            };
+            if (!isAbsolute(block.path)) return skip("is not an absolute path");
+            let stats;
+            try {
+              stats = statSync(block.path);
+            } catch {
+              return skip("is missing");
             }
+            if (!stats.isFile()) return skip("is not a regular file");
+            if (stats.size > MAX_REPORT_ATTACHMENT_BYTES) {
+              return skip(`is ${stats.size} bytes, over the ${MAX_REPORT_ATTACHMENT_BYTES} byte limit`);
+            }
+            // The stored size may be stale; the live size is what ships.
+            if (block.type === "localFile" && block.sizeBytes !== undefined) block.sizeBytes = stats.size;
+            return true;
           },
         );
         await bb.sdk.threads.send({
@@ -2505,6 +2526,12 @@ export default async function plugin(bb: BbPluginApi) {
       "attachments",
       normalizeAttachmentPaths(params.attachments).filter((path) => !imagePaths.has(path)),
     );
+    const totalBytes = [...images, ...attachments].reduce((total, entry) => total + entry.sizeBytes, 0);
+    if (totalBytes > MAX_REPORT_ATTACHMENT_TOTAL_BYTES) {
+      throw new Error(
+        `polecat_report: attachments total ${totalBytes} bytes; the combined images+attachments limit is ${MAX_REPORT_ATTACHMENT_TOTAL_BYTES} bytes.`,
+      );
+    }
     const attachmentBlocks = reportAttachmentBlocks(images, attachments);
     const now = Date.now();
     db.prepare(`UPDATE town_threads SET state=?, result=?, blocker=?, recommendation=?, active_since=NULL, updated_at=?, last_report_at=? WHERE thread_id=?`).run(
