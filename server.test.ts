@@ -1130,8 +1130,47 @@ describe("madmax town backend", () => {
     expect(input).toEqual([
       expect.objectContaining({ type: "text" }),
       { type: "localImage", path: image },
-      { type: "localFile", path: log, name: "run.log" },
+      { type: "localFile", path: log, name: "run.log", sizeBytes: Buffer.byteLength("all tests passed\n") },
     ]);
+  });
+
+  it("dedupes a path listed in both images and attachments to one image block", async () => {
+    const { host, polecatId } = await startTownWithPolecat();
+    const { image } = await makeEvidenceFiles();
+
+    await host.harness.behavior.callAgentTool(
+      "polecat_report",
+      { state: "ready", result: "Done.", images: [image], attachments: [image] },
+      { threadId: polecatId },
+    );
+
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    const report = sends.find((args: unknown[]) => JSON.stringify(args[0]).includes("Polecat report"))!;
+    const input = (report[0] as { input: unknown[] }).input;
+    expect(input.filter((block) => (block as { type?: string }).type === "localImage")).toHaveLength(1);
+    expect(input.filter((block) => (block as { type?: string }).type === "localFile")).toHaveLength(0);
+  });
+
+  it("rejects an oversized attachment with a clear error", async () => {
+    const { host, polecatId } = await startTownWithPolecat();
+    const { dir } = await makeEvidenceFiles();
+    const big = join(dir, "huge.log");
+    // A sparse file over the 25 MiB per-file cap, written without disk cost.
+    const { openSync, closeSync, ftruncateSync } = await import("node:fs");
+    const handle = openSync(big, "w");
+    try {
+      ftruncateSync(handle, 25 * 1024 * 1024 + 1);
+    } finally {
+      closeSync(handle);
+    }
+
+    await expect(
+      host.harness.behavior.callAgentTool(
+        "polecat_report",
+        { state: "ready", result: "Done.", attachments: [big] },
+        { threadId: polecatId },
+      ),
+    ).rejects.toThrow(new RegExp(`attachments: "${escapeRegExp(big)}" is ${25 * 1024 * 1024 + 1} bytes`));
   });
 
   it("rejects bad report attachment paths before changing town state", async () => {
@@ -1214,7 +1253,12 @@ describe("madmax town backend", () => {
       expect(queued).toBeDefined();
       expect(JSON.parse(queued!.attachments!)).toEqual([
         { type: "localImage", path: image },
-        { type: "localFile", path: log, name: "run.log" },
+        {
+          type: "localFile",
+          path: log,
+          name: "run.log",
+          sizeBytes: Buffer.byteLength("all tests passed\n"),
+        },
       ]);
     } finally {
       db.close();
@@ -1294,6 +1338,87 @@ describe("madmax town backend", () => {
         entry.message.includes("malformed attachment data"),
       ),
     ).toBe(true);
+  });
+
+  it("degrades individual attachment problems at delivery instead of failing", async () => {
+    const { host, mayorId } = await startTownWithPolecat();
+    const { dir, image } = await makeEvidenceFiles();
+    const vanished = join(dir, "vanished.png");
+    // Two queued rows: one references a file that no longer exists, the
+    // other carries a block type delivery does not recognize. Each must
+    // still deliver its text and its surviving attachment.
+    const db = new Database(host.bb.storage.database().name);
+    try {
+      const insert = db.prepare(
+        `INSERT INTO alert_outbox (dedupe_key, target_thread_id, source_thread_id, message, attachments, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      insert.run(
+        "vanished:1",
+        mayorId,
+        mayorId,
+        "Alert with a vanished attachment",
+        JSON.stringify([
+          { type: "localImage", path: image },
+          { type: "localImage", path: vanished },
+        ]),
+        Date.now(),
+      );
+      insert.run(
+        "unknown:1",
+        mayorId,
+        mayorId,
+        "Alert with an unknown attachment block",
+        JSON.stringify([
+          { type: "localFile", path: image, name: "after.png" },
+          { type: "webImage", url: "https://example.com/x.png" },
+        ]),
+        Date.now(),
+      );
+    } finally {
+      db.close();
+    }
+
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      makeThreadResponse({ id: args.threadId, status: "idle" }));
+    host.harness.inspection.sdk.stub("threads.update", () => ({ ok: true }));
+    const { controller, done } = host.harness.behavior.runService("deacon");
+    try {
+      await waitForCall(
+        () => {
+          const sent = host.harness.inspection.sdk.callsTo("threads.send").map((args: unknown[]) => JSON.stringify(args[0]));
+          return (
+            sent.some((payload) => payload.includes("Alert with a vanished attachment")) &&
+            sent.some((payload) => payload.includes("Alert with an unknown attachment block"))
+          );
+        },
+        "both degraded alerts",
+      );
+    } finally {
+      controller.abort();
+      await done;
+    }
+
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    const vanishedAlert = sends.find((args: unknown[]) =>
+      JSON.stringify(args[0]).includes("Alert with a vanished attachment"),
+    )!;
+    expect((vanishedAlert[0] as { input: { type: string; path?: string }[] }).input).toEqual([
+      expect.objectContaining({ type: "text" }),
+      { type: "localImage", path: image },
+    ]);
+    const unknownAlert = sends.find((args: unknown[]) =>
+      JSON.stringify(args[0]).includes("Alert with an unknown attachment block"),
+    )!;
+    expect((unknownAlert[0] as { input: { type: string; path?: string }[] }).input).toEqual([
+      expect.objectContaining({ type: "text" }),
+      { type: "localFile", path: image, name: "after.png" },
+    ]);
+    const warnings = host.harness.inspection.logEntries
+      .map((entry: { message: string }) => entry.message)
+      .join("\n");
+    expect(warnings).toContain(`missing attachment (${vanished})`);
+    expect(warnings).toContain("not a recognized block");
   });
 });
 

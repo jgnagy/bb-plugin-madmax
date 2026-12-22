@@ -36,6 +36,9 @@ const MAX_ALERT_LENGTH = 3_000;
 const MAX_RESULT_LENGTH = 8_000;
 // Per-field cap on report attachments (images and other files each).
 const MAX_REPORT_ATTACHMENTS = 10;
+// Per-file byte cap on report attachments, so one oversized file cannot
+// stall message delivery or bloat the outbox indefinitely.
+const MAX_REPORT_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const BUSY_STATUSES = new Set(["active", "starting", "stopping", "pending"]);
 const REALTIME_CHANNEL = "town-changed";
 const BD_TIMEOUT_MS = 60_000;
@@ -260,14 +263,14 @@ const reportImagePaths = z
   .max(MAX_REPORT_ATTACHMENTS)
   .optional()
   .describe(
-    "Absolute local file paths of pictures to attach to this report (for example before/after screenshots), up to 10. Each is delivered as an image in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
+    "Absolute local file paths of pictures to attach to this report (for example before/after screenshots), up to 10 files of 25 MiB each. Each is delivered as an image in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
   );
 const reportAttachmentPaths = z
   .array(z.string().trim().min(1).max(2_000))
   .max(MAX_REPORT_ATTACHMENTS)
   .optional()
   .describe(
-    "Absolute local file paths of other files to attach to this report (for example logs or diffs), up to 10. Each is delivered as a file in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
+    "Absolute local file paths of other files to attach to this report (for example logs or diffs), up to 10 files of 25 MiB each. Each is delivered as a file in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
   );
 
 const optionalReport = z.object({
@@ -317,12 +320,13 @@ export const reportRules = z.discriminatedUnion("state", [optionalReport, readyR
 
 /**
  * A report attachment normalized into a prompt input block: images go as
- * `localImage`, other files as `localFile` (named after the file itself).
- * Paths are absolute and verified to exist before any town state changes.
+ * `localImage`, other files as `localFile` (named after the file itself,
+ * with its size). Paths are absolute, verified to exist, and size-bounded
+ * before any town state changes.
  */
 export type ReportAttachment =
   | { type: "localImage"; path: string }
-  | { type: "localFile"; path: string; name: string };
+  | { type: "localFile"; path: string; name: string; sizeBytes?: number };
 
 /** Trim and dedupe attachment paths, preserving first-seen order. */
 function normalizeAttachmentPaths(values: string[] | undefined): string[] {
@@ -338,8 +342,18 @@ function normalizeAttachmentPaths(values: string[] | undefined): string[] {
   return paths;
 }
 
-/** Reject non-absolute or missing/non-file paths, naming the bad path. */
-function validateAttachmentPaths(field: "images" | "attachments", paths: string[]): void {
+/** A verified attachment path with the size the delivery block carries. */
+interface VerifiedAttachment {
+  path: string;
+  sizeBytes: number;
+}
+
+/**
+ * Reject non-absolute, missing, non-file, or oversized paths, naming the
+ * bad path. Returns the verified paths with their sizes.
+ */
+function validateAttachmentPaths(field: "images" | "attachments", paths: string[]): VerifiedAttachment[] {
+  const verified: VerifiedAttachment[] = [];
   for (const path of paths) {
     if (!isAbsolute(path)) {
       throw new Error(`polecat_report ${field}: "${path}" is not an absolute path on this host.`);
@@ -353,21 +367,36 @@ function validateAttachmentPaths(field: "images" | "attachments", paths: string[
     if (!stats.isFile()) {
       throw new Error(`polecat_report ${field}: "${path}" is not a regular file.`);
     }
+    if (stats.size > MAX_REPORT_ATTACHMENT_BYTES) {
+      throw new Error(
+        `polecat_report ${field}: "${path}" is ${stats.size} bytes; the limit is ${MAX_REPORT_ATTACHMENT_BYTES} bytes per file.`,
+      );
+    }
+    verified.push({ path, sizeBytes: stats.size });
   }
+  return verified;
 }
 
 /** Normalize verified paths into prompt input blocks for the report message. */
-function reportAttachmentBlocks(images: string[], attachments: string[]): ReportAttachment[] {
+function reportAttachmentBlocks(
+  images: VerifiedAttachment[],
+  attachments: VerifiedAttachment[],
+): ReportAttachment[] {
   return [
-    ...images.map((path) => ({ type: "localImage" as const, path })),
-    ...attachments.map((path) => ({ type: "localFile" as const, path, name: basename(path) })),
+    ...images.map(({ path }) => ({ type: "localImage" as const, path })),
+    ...attachments.map(({ path, sizeBytes }) => ({
+      type: "localFile" as const,
+      path,
+      name: basename(path),
+      sizeBytes,
+    })),
   ];
 }
 
 /**
- * Re-read attachment blocks stored on an outbox row. Anything malformed —
- * unparseable JSON or a block we do not recognize — falls back to text-only
- * with a warning, never a failed delivery.
+ * Re-read attachment blocks stored on an outbox row. Unrecognizable blocks
+ * are skipped individually with a warning; only data too broken to read at
+ * all (unparseable JSON) falls back to text-only — never a failed delivery.
  */
 function parseStoredAttachments(
   key: string,
@@ -375,7 +404,7 @@ function parseStoredAttachments(
   warn: (message: string) => void,
 ): ReportAttachment[] {
   if (!stored) return [];
-  const malformed = (reason: string): ReportAttachment[] => {
+  const textOnly = (reason: string): ReportAttachment[] => {
     warn(`Alert ${key} carries malformed attachment data (${reason}); delivering the alert text only.`);
     return [];
   };
@@ -383,25 +412,35 @@ function parseStoredAttachments(
   try {
     parsed = JSON.parse(stored);
   } catch {
-    return malformed("unparseable JSON");
+    return textOnly("unparseable JSON");
   }
-  if (!Array.isArray(parsed)) return malformed("JSON is not an array");
+  if (!Array.isArray(parsed)) return textOnly("JSON is not an array");
   const blocks: ReportAttachment[] = [];
-  for (const item of parsed) {
-    if (typeof item !== "object" || item === null) return malformed("the array holds a non-object");
+  parsed.forEach((item, index) => {
+    if (typeof item !== "object" || item === null) {
+      warn(`Alert ${key} attachment ${index} is not an object; skipping it.`);
+      return;
+    }
     const candidate = item as Record<string, unknown>;
     if (candidate.type === "localImage" && typeof candidate.path === "string" && candidate.path) {
       blocks.push({ type: "localImage", path: candidate.path });
-      continue;
+      return;
     }
     if (candidate.type === "localFile" && typeof candidate.path === "string" && candidate.path) {
       const name =
         typeof candidate.name === "string" && candidate.name ? candidate.name : basename(candidate.path);
-      blocks.push({ type: "localFile", path: candidate.path, name });
-      continue;
+      blocks.push({
+        type: "localFile",
+        path: candidate.path,
+        name,
+        ...(typeof candidate.sizeBytes === "number" && Number.isFinite(candidate.sizeBytes)
+          ? { sizeBytes: candidate.sizeBytes }
+          : {}),
+      });
+      return;
     }
-    return malformed("the array holds an unrecognized block");
-  }
+    warn(`Alert ${key} attachment ${index} is not a recognized block; skipping it.`);
+  });
   return blocks;
 }
 
@@ -2398,7 +2437,19 @@ export default async function plugin(bb: BbPluginApi) {
       const alert = db.prepare<[string]>(`SELECT * FROM alert_outbox WHERE dedupe_key=?`).get(key) as AlertRow | undefined;
       if (!alert || alert.delivered_at !== null) return true;
       try {
-        const stored = parseStoredAttachments(key, alert.attachments, (message) => bb.log.warn(message));
+        // Evidence can vanish between enqueue and delivery (temp cleanup,
+        // archived worktree): skip vanished files rather than fail every
+        // retry; the alert text always goes out.
+        const stored = parseStoredAttachments(key, alert.attachments, (message) => bb.log.warn(message)).filter(
+          (block) => {
+            try {
+              return statSync(block.path).isFile();
+            } catch {
+              bb.log.warn(`Alert ${key} references a missing attachment (${block.path}); skipping it.`);
+              return false;
+            }
+          },
+        );
         await bb.sdk.threads.send({
           threadId: alert.target_thread_id,
           mode: "queue-if-active",
@@ -2446,11 +2497,14 @@ export default async function plugin(bb: BbPluginApi) {
       throw new Error(`Managed thread ${threadId} is ${row.state} and can no longer report.`);
     }
     // Validate attachments before any town state changes; errors name the
-    // bad path so the caller can fix it and report again.
-    const images = normalizeAttachmentPaths(params.images);
-    const attachments = normalizeAttachmentPaths(params.attachments);
-    validateAttachmentPaths("images", images);
-    validateAttachmentPaths("attachments", attachments);
+    // bad path so the caller can fix it and report again. A path listed in
+    // both fields rides once, as the image.
+    const images = validateAttachmentPaths("images", normalizeAttachmentPaths(params.images));
+    const imagePaths = new Set(images.map((image) => image.path));
+    const attachments = validateAttachmentPaths(
+      "attachments",
+      normalizeAttachmentPaths(params.attachments).filter((path) => !imagePaths.has(path)),
+    );
     const attachmentBlocks = reportAttachmentBlocks(images, attachments);
     const now = Date.now();
     db.prepare(`UPDATE town_threads SET state=?, result=?, blocker=?, recommendation=?, active_since=NULL, updated_at=?, last_report_at=? WHERE thread_id=?`).run(
