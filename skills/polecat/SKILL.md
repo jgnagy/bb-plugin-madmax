@@ -50,6 +50,15 @@ memory, so say everything worth keeping in the report itself.
 - End every session with a final report — what you did, where (files/branch),
   how you verified it, and what is left or blocked. Put questions and
   decisions in the report plainly.
+- For work with a visual component, attach the evidence: capture
+  before/after screenshots with the project's browser or test tooling
+  (e.g. `bb browser capture <tab> --output <absolute-path>`), and pass the
+  absolute paths through `polecat_report`: `images` for pictures,
+  `attachments` for other files (logs, diffs). They are attached to the
+  report message the Mayor (or the polecat that commissioned your review)
+  receives, up to 10 per field. Paths must be absolute and exist on this
+  host. Pull/merge request descriptions do not inherit these attachments —
+  host images separately if the PR itself should show them.
 - If your brief authorizes opening a PR: when you open it, put the full PR
   URL in your report. The town watches it — when the forge reports it
   merged, the bead closes and your thread is marked complete automatically.

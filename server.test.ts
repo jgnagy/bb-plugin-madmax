@@ -59,6 +59,11 @@ interface Host {
   host: any;
 }
 
+/** Escapes a literal path for use inside a RegExp. */
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** Stubs the sdk for a start flow without running it. Returns the spawned ids. */
 function stubTownStart(host: Host["host"]) {
   const spawned: string[] = [];
@@ -1065,6 +1070,230 @@ describe("madmax town backend", () => {
       path: resolve(homedir(), "towns/kept"),
       recursive: true,
     });
+  });
+
+  // --- Report attachments -------------------------------------------------
+
+  /** Poll until the predicate holds; fail the test when it never does. */
+  async function waitForCall(predicate: () => boolean, what: string, timeoutMs = 30_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  /** Two real evidence files on disk: a picture and a log. */
+  async function makeEvidenceFiles() {
+    const dir = await mkdtemp(join(tmpdir(), "madmax-evidence-"));
+    const image = join(dir, "after.png");
+    const log = join(dir, "run.log");
+    await writeFile(image, "fake-png-bytes");
+    await writeFile(log, "all tests passed\n");
+    return { dir, image, log };
+  }
+
+  /** Start a town and sling one polecat; returns both thread ids. */
+  async function startTownWithPolecat() {
+    const host = await makeHost();
+    const { started, spawned } = await startTown(host);
+    await host.harness.behavior.callAgentTool(
+      "town_sling",
+      { title: "Restyle the checkout", mission: "Make the totals page match the mock." },
+      { threadId: started.threadId },
+    );
+    return { host, mayorId: started.threadId, polecatId: spawned[1]! };
+  }
+
+  it("attaches report images and files to the Mayor's message", async () => {
+    const { host, mayorId, polecatId } = await startTownWithPolecat();
+    const { image, log } = await makeEvidenceFiles();
+
+    await host.harness.behavior.callAgentTool(
+      "polecat_report",
+      {
+        state: "ready",
+        result: "Restyled; before/after attached.",
+        // The same path twice must dedupe to a single block.
+        images: [image, `  ${image}  `],
+        attachments: [log],
+      },
+      { threadId: polecatId },
+    );
+
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    const report = sends.find((args: unknown[]) => JSON.stringify(args[0]).includes("Polecat report"));
+    expect(report).toBeDefined();
+    expect((report![0] as { threadId: string }).threadId).toBe(mayorId);
+    const input = (report![0] as { input: unknown[] }).input;
+    expect(input[0]).toMatchObject({ type: "text", text: expect.stringContaining("Restyled; before/after attached.") });
+    expect(input).toEqual([
+      expect.objectContaining({ type: "text" }),
+      { type: "localImage", path: image },
+      { type: "localFile", path: log, name: "run.log" },
+    ]);
+  });
+
+  it("rejects bad report attachment paths before changing town state", async () => {
+    const { host, polecatId } = await startTownWithPolecat();
+    const { dir, image } = await makeEvidenceFiles();
+    const report = (params: Record<string, unknown>) =>
+      host.harness.behavior.callAgentTool("polecat_report", { state: "ready", result: "Done.", ...params }, { threadId: polecatId });
+
+    await expect(report({ images: ["evidence/after.png"] })).rejects.toThrow(
+      /images: "evidence\/after\.png" is not an absolute path/,
+    );
+    await expect(report({ images: [join(dir, "missing.png")] })).rejects.toThrow(
+      new RegExp(`images: "${escapeRegExp(join(dir, "missing.png"))}" does not exist`),
+    );
+    // The directory itself exists but is not a regular file.
+    await expect(report({ attachments: [dir] })).rejects.toThrow(
+      new RegExp(`attachments: "${escapeRegExp(dir)}" is not a regular file`),
+    );
+
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      threads: { threadId: string; state: string }[];
+    };
+    const polecat = status.threads.find((thread) => thread.threadId === polecatId);
+    expect(polecat?.state).not.toBe("ready");
+    // No report text ever reached the Mayor.
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    expect(sends.filter((args: unknown[]) => JSON.stringify(args[0]).includes("Polecat report"))).toEqual([]);
+  });
+
+  it("routes reviewer report attachments to the requesting polecat", async () => {
+    const { host, polecatId } = await startTownWithPolecat();
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      makeThreadResponse({ id: args.threadId, status: "idle", environmentId: "env_work_1" }));
+    await host.harness.behavior.callAgentTool("polecat_request_review", { mode: "lite" }, { threadId: polecatId });
+
+    const status = (await host.harness.behavior.callRpc("status", null)) as {
+      threads: { threadId: string; role: string }[];
+    };
+    const reviewer = status.threads.find((thread) => thread.role === "reviewer")!;
+    const { image } = await makeEvidenceFiles();
+
+    await host.harness.behavior.callAgentTool(
+      "polecat_report",
+      { state: "ready", result: "Verdict: fix the guard clause.", recommendation: "ship", images: [image] },
+      { threadId: reviewer.threadId },
+    );
+
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    const report = sends.find((args: unknown[]) => JSON.stringify(args[0]).includes("Reviewer report"));
+    expect(report).toBeDefined();
+    expect((report![0] as { threadId: string }).threadId).toBe(polecatId);
+    const input = (report![0] as { input: unknown[] }).input;
+    expect(input[0]).toMatchObject({ type: "text" });
+    expect(input).toContainEqual({ type: "localImage", path: image });
+  });
+
+  it("persists report attachments in the outbox and redelivers them on retry", async () => {
+    const { host, polecatId } = await startTownWithPolecat();
+    const { image, log } = await makeEvidenceFiles();
+
+    // The first delivery attempt fails, so the report stays queued.
+    let failSend = true;
+    host.harness.inspection.sdk.stub("threads.send", () => {
+      if (failSend) throw new Error("Mayor thread unreachable");
+      return { ok: true };
+    });
+    await expect(
+      host.harness.behavior.callAgentTool(
+        "polecat_report",
+        { state: "ready", result: "Restyled; screenshot attached.", images: [image], attachments: [log] },
+        { threadId: polecatId },
+      ),
+    ).rejects.toThrow(/could not be delivered/);
+
+    const db = new Database(host.bb.storage.database().name);
+    try {
+      const queued = db
+        .prepare(`SELECT * FROM alert_outbox WHERE message LIKE '%Polecat report%' AND delivered_at IS NULL`)
+        .get() as { attachments: string | null } | undefined;
+      expect(queued).toBeDefined();
+      expect(JSON.parse(queued!.attachments!)).toEqual([
+        { type: "localImage", path: image },
+        { type: "localFile", path: log, name: "run.log" },
+      ]);
+    } finally {
+      db.close();
+    }
+
+    // The deacon's retry loop delivers the queued alert — attachments and all.
+    failSend = false;
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      makeThreadResponse({ id: args.threadId, status: "idle" }));
+    host.harness.inspection.sdk.stub("threads.update", () => ({ ok: true }));
+    const { controller, done } = host.harness.behavior.runService("deacon");
+    try {
+      await waitForCall(
+        () =>
+          host.harness.inspection.sdk.callsTo("threads.send").some((args: unknown[]) => {
+            const call = args[0] as { input?: unknown[] } | undefined;
+            return (
+              JSON.stringify(args[0]).includes("Polecat report") &&
+              call?.input?.some((block) => (block as { type?: string }).type === "localImage")
+            );
+          }),
+        "the redelivered report",
+      );
+    } finally {
+      controller.abort();
+      await done;
+    }
+
+    const retry = new Database(host.bb.storage.database().name);
+    try {
+      const delivered = retry
+        .prepare(`SELECT * FROM alert_outbox WHERE message LIKE '%Polecat report%'`)
+        .get() as { delivered_at: number | null; attempts: number } | undefined;
+      expect(delivered?.delivered_at).not.toBeNull();
+      expect(delivered?.attempts).toBe(2);
+    } finally {
+      retry.close();
+    }
+  });
+
+  it("delivers a text-only alert when its stored attachment data is malformed", async () => {
+    const { host, mayorId } = await startTownWithPolecat();
+    // A row written by a buggy or older writer: attachments are not valid JSON.
+    const db = new Database(host.bb.storage.database().name);
+    try {
+      db.prepare(
+        `INSERT INTO alert_outbox (dedupe_key, target_thread_id, source_thread_id, message, attachments, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run("malformed:1", mayorId, mayorId, "Legacy alert with attachments", "{not json", Date.now());
+    } finally {
+      db.close();
+    }
+
+    host.harness.inspection.sdk.stub("threads.get", (args: { threadId: string }) =>
+      makeThreadResponse({ id: args.threadId, status: "idle" }));
+    host.harness.inspection.sdk.stub("threads.update", () => ({ ok: true }));
+    const { controller, done } = host.harness.behavior.runService("deacon");
+    try {
+      await waitForCall(
+        () =>
+          host.harness.inspection.sdk.callsTo("threads.send").some((args: unknown[]) =>
+            JSON.stringify(args[0]).includes("Legacy alert with attachments"),
+          ),
+        "the legacy alert",
+      );
+    } finally {
+      controller.abort();
+      await done;
+    }
+
+    const sends = host.harness.inspection.sdk.callsTo("threads.send");
+    const alert = sends.find((args: unknown[]) => JSON.stringify(args[0]).includes("Legacy alert with attachments"))!;
+    expect((alert[0] as { input: unknown[] }).input).toHaveLength(1);
+    expect((alert[0] as { input: { type: string }[] }).input[0]).toMatchObject({ type: "text" });
+    expect(
+      host.harness.inspection.logEntries.some((entry: { message: string }) =>
+        entry.message.includes("malformed attachment data"),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -2577,6 +2806,44 @@ describe("polecat_report schema", () => {
     expect(schema.anyOf).toBeUndefined();
     expect(schema.oneOf).toBeUndefined();
     expect(schema.allOf).toBeUndefined();
+  });
+
+  it("keeps the schema flat while carrying image and attachment fields", () => {
+    const schema = z.toJSONSchema(reportParams, { io: "input" }) as {
+      type: string;
+      anyOf?: unknown;
+      oneOf?: unknown;
+      allOf?: unknown;
+      properties: Record<string, { type?: string; items?: { type?: string }; maxItems?: number }>;
+    };
+    expect(schema.type).toBe("object");
+    expect(schema.anyOf).toBeUndefined();
+    expect(schema.oneOf).toBeUndefined();
+    expect(schema.allOf).toBeUndefined();
+    for (const field of ["images", "attachments"] as const) {
+      expect(schema.properties[field]?.type).toBe("array");
+      expect(schema.properties[field]?.items?.type).toBe("string");
+      expect(schema.properties[field]?.maxItems).toBe(10);
+    }
+  });
+
+  it("accepts image and attachment arrays in every runtime state", () => {
+    const extras = { images: ["/abs/after.png"], attachments: ["/abs/run.log"] };
+    const ready = reportRules.parse({ state: "ready", result: "Done.", ...extras });
+    expect(ready.images).toEqual(["/abs/after.png"]);
+    expect(ready.attachments).toEqual(["/abs/run.log"]);
+    expect(reportRules.parse({ state: "active", ...extras }).state).toBe("active");
+    expect(reportRules.parse({ state: "idle", ...extras }).state).toBe("idle");
+    expect(reportRules.parse({ state: "failed", result: "Lint broke", ...extras }).state).toBe("failed");
+    expect(
+      reportRules.parse({ state: "blocked", blocker: "Needs creds", recommendation: "Log in", ...extras }).state,
+    ).toBe("blocked");
+    expect(() => reportRules.parse({ state: "ready", result: "Done.", images: "after.png" })).toThrow();
+    expect(() => reportRules.parse({ state: "ready", result: "Done.", attachments: 42 })).toThrow();
+    expect(() =>
+      reportRules.parse({ state: "ready", result: "Done.", images: Array.from({ length: 11 }, (_, i) => `/abs/${i}.png`) }),
+    ).toThrow();
+    expect(() => reportRules.parse({ state: "ready", result: "Done.", attachments: [""] })).toThrow();
   });
 
   it("enforces ready and blocked rules at runtime", () => {

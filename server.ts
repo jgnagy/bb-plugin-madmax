@@ -14,10 +14,10 @@
 // the brief template, model tiers, escalation, and the never-commit-to-main law.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   defineRpcContract,
@@ -34,6 +34,8 @@ const RULES_FILE = "town.md";
 const RECONCILE_INTERVAL_MS = 30_000;
 const MAX_ALERT_LENGTH = 3_000;
 const MAX_RESULT_LENGTH = 8_000;
+// Per-field cap on report attachments (images and other files each).
+const MAX_REPORT_ATTACHMENTS = 10;
 const BUSY_STATUSES = new Set(["active", "starting", "stopping", "pending"]);
 const REALTIME_CHANNEL = "town-changed";
 const BD_TIMEOUT_MS = 60_000;
@@ -253,23 +255,44 @@ const slingParams = z.object({
   openPr: z.boolean().optional().describe("The owner has approved opening a pull request for this work. The polecat pushes its branch and opens the PR when the work is complete."),
 });
 
+const reportImagePaths = z
+  .array(z.string().trim().min(1).max(2_000))
+  .max(MAX_REPORT_ATTACHMENTS)
+  .optional()
+  .describe(
+    "Absolute local file paths of pictures to attach to this report (for example before/after screenshots), up to 10. Each is delivered as an image in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
+  );
+const reportAttachmentPaths = z
+  .array(z.string().trim().min(1).max(2_000))
+  .max(MAX_REPORT_ATTACHMENTS)
+  .optional()
+  .describe(
+    "Absolute local file paths of other files to attach to this report (for example logs or diffs), up to 10. Each is delivered as a file in the report message the Mayor (or the requesting polecat) receives. Paths must exist on this host.",
+  );
+
 const optionalReport = z.object({
   state: z.enum(["active", "idle", "failed"]),
   result: z.string().trim().max(MAX_RESULT_LENGTH).optional(),
   blocker: z.never().optional(),
   recommendation: z.string().trim().max(4_000).optional(),
+  images: reportImagePaths,
+  attachments: reportAttachmentPaths,
 });
 const readyReport = z.object({
   state: z.literal("ready"),
   result: z.string().trim().min(1).max(MAX_RESULT_LENGTH),
   blocker: z.never().optional(),
   recommendation: z.string().trim().max(4_000).optional(),
+  images: reportImagePaths,
+  attachments: reportAttachmentPaths,
 });
 const blockedReport = z.object({
   state: z.literal("blocked"),
   result: z.string().trim().max(MAX_RESULT_LENGTH).optional(),
   blocker: z.string().trim().min(1).max(4_000),
   recommendation: z.string().trim().min(1).max(4_000),
+  images: reportImagePaths,
+  attachments: reportAttachmentPaths,
 });
 // Top-level object so provider tool schemas (e.g. Bedrock) accept it; the
 // discriminated rules below are enforced at runtime in report().
@@ -278,6 +301,8 @@ export const reportParams = z.object({
   result: z.string().trim().max(MAX_RESULT_LENGTH).optional(),
   blocker: z.string().trim().min(1).max(4_000).optional(),
   recommendation: z.string().trim().max(4_000).optional(),
+  images: reportImagePaths,
+  attachments: reportAttachmentPaths,
 });
 
 // Runtime enforcement for polecat_report: the flat schema above is what
@@ -289,6 +314,96 @@ export function parseReport(params: unknown): z.infer<typeof reportRules> {
   throw new Error(`Invalid polecat_report: ${problems.join("; ")}`);
 }
 export const reportRules = z.discriminatedUnion("state", [optionalReport, readyReport, blockedReport]);
+
+/**
+ * A report attachment normalized into a prompt input block: images go as
+ * `localImage`, other files as `localFile` (named after the file itself).
+ * Paths are absolute and verified to exist before any town state changes.
+ */
+export type ReportAttachment =
+  | { type: "localImage"; path: string }
+  | { type: "localFile"; path: string; name: string };
+
+/** Trim and dedupe attachment paths, preserving first-seen order. */
+function normalizeAttachmentPaths(values: string[] | undefined): string[] {
+  if (!values) return [];
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const value of values) {
+    const path = value.trim();
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    paths.push(path);
+  }
+  return paths;
+}
+
+/** Reject non-absolute or missing/non-file paths, naming the bad path. */
+function validateAttachmentPaths(field: "images" | "attachments", paths: string[]): void {
+  for (const path of paths) {
+    if (!isAbsolute(path)) {
+      throw new Error(`polecat_report ${field}: "${path}" is not an absolute path on this host.`);
+    }
+    let stats;
+    try {
+      stats = statSync(path);
+    } catch {
+      throw new Error(`polecat_report ${field}: "${path}" does not exist on this host.`);
+    }
+    if (!stats.isFile()) {
+      throw new Error(`polecat_report ${field}: "${path}" is not a regular file.`);
+    }
+  }
+}
+
+/** Normalize verified paths into prompt input blocks for the report message. */
+function reportAttachmentBlocks(images: string[], attachments: string[]): ReportAttachment[] {
+  return [
+    ...images.map((path) => ({ type: "localImage" as const, path })),
+    ...attachments.map((path) => ({ type: "localFile" as const, path, name: basename(path) })),
+  ];
+}
+
+/**
+ * Re-read attachment blocks stored on an outbox row. Anything malformed —
+ * unparseable JSON or a block we do not recognize — falls back to text-only
+ * with a warning, never a failed delivery.
+ */
+function parseStoredAttachments(
+  key: string,
+  stored: string | null | undefined,
+  warn: (message: string) => void,
+): ReportAttachment[] {
+  if (!stored) return [];
+  const malformed = (reason: string): ReportAttachment[] => {
+    warn(`Alert ${key} carries malformed attachment data (${reason}); delivering the alert text only.`);
+    return [];
+  };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stored);
+  } catch {
+    return malformed("unparseable JSON");
+  }
+  if (!Array.isArray(parsed)) return malformed("JSON is not an array");
+  const blocks: ReportAttachment[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "object" || item === null) return malformed("the array holds a non-object");
+    const candidate = item as Record<string, unknown>;
+    if (candidate.type === "localImage" && typeof candidate.path === "string" && candidate.path) {
+      blocks.push({ type: "localImage", path: candidate.path });
+      continue;
+    }
+    if (candidate.type === "localFile" && typeof candidate.path === "string" && candidate.path) {
+      const name =
+        typeof candidate.name === "string" && candidate.name ? candidate.name : basename(candidate.path);
+      blocks.push({ type: "localFile", path: candidate.path, name });
+      continue;
+    }
+    return malformed("the array holds an unrecognized block");
+  }
+  return blocks;
+}
 
 /** A bd issue as returned by `bd list/show --json` (fields we rely on). */
 const beadSchema = z.object({
@@ -552,6 +667,7 @@ interface AlertRow {
   target_thread_id: string;
   source_thread_id: string;
   message: string;
+  attachments: string | null;
   delivered_at: number | null;
   attempts: number;
   last_error: string | null;
@@ -785,6 +901,9 @@ export default async function plugin(bb: BbPluginApi) {
     // Ownership token, one per plugin instance. pid alone cannot tell two
     // instances in the same process apart.
     `ALTER TABLE spawn_locks ADD COLUMN token TEXT`,
+    // Report attachments ride along as JSON prompt input blocks so a retried
+    // delivery still carries them. NULL for every text-only alert.
+    `ALTER TABLE alert_outbox ADD COLUMN attachments TEXT`,
   ]);
 
   const allRows = db.prepare(`SELECT * FROM town_threads ORDER BY created_at ASC`);
@@ -2252,14 +2371,22 @@ export default async function plugin(bb: BbPluginApi) {
     return { oldThreadId: threadId, threadId: result.threadId };
   }
 
-  function enqueueAlert(row: ManagedRow, key: string, message: string, targetOverride?: string) {
+  function enqueueAlert(
+    row: ManagedRow,
+    key: string,
+    message: string,
+    targetOverride?: string,
+    attachments?: ReportAttachment[],
+  ) {
     const target = targetOverride ?? (row.role === "mayor" ? row.thread_id : row.mayor_thread_id);
     if (!target) throw new Error(`Managed thread ${row.thread_id} has no recipient for its notification.`);
     db.prepare(`INSERT OR IGNORE INTO alert_outbox
-      (dedupe_key, target_thread_id, source_thread_id, message, created_at)
-      VALUES (?, ?, ?, ?, ?)`).run(
+      (dedupe_key, target_thread_id, source_thread_id, message, attachments, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(
       `${row.thread_id}:${key}`, target, row.thread_id,
-      clip(`[Town lifecycle alert]\n${message}`), Date.now(),
+      clip(`[Town lifecycle alert]\n${message}`),
+      attachments?.length ? JSON.stringify(attachments) : null,
+      Date.now(),
     );
     return `${row.thread_id}:${key}`;
   }
@@ -2271,10 +2398,14 @@ export default async function plugin(bb: BbPluginApi) {
       const alert = db.prepare<[string]>(`SELECT * FROM alert_outbox WHERE dedupe_key=?`).get(key) as AlertRow | undefined;
       if (!alert || alert.delivered_at !== null) return true;
       try {
+        const stored = parseStoredAttachments(key, alert.attachments, (message) => bb.log.warn(message));
         await bb.sdk.threads.send({
           threadId: alert.target_thread_id,
           mode: "queue-if-active",
-          input: [{ type: "text", text: clip(alert.message), mentions: [] }],
+          input: [
+            { type: "text", text: clip(alert.message), mentions: [] },
+            ...stored,
+          ],
         });
         db.prepare(`UPDATE alert_outbox SET delivered_at=?, attempts=attempts+1, last_error=NULL WHERE dedupe_key=?`).run(Date.now(), key);
         return true;
@@ -2293,8 +2424,14 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function alertMayor(row: ManagedRow, key: string, message: string, targetOverride?: string) {
-    const outboxKey = enqueueAlert(row, key, message, targetOverride);
+  async function alertMayor(
+    row: ManagedRow,
+    key: string,
+    message: string,
+    targetOverride?: string,
+    attachments?: ReportAttachment[],
+  ) {
+    const outboxKey = enqueueAlert(row, key, message, targetOverride, attachments);
     return deliverAlert(outboxKey);
   }
 
@@ -2308,6 +2445,13 @@ export default async function plugin(bb: BbPluginApi) {
     if (["complete", "archived", "deleted"].includes(row.state)) {
       throw new Error(`Managed thread ${threadId} is ${row.state} and can no longer report.`);
     }
+    // Validate attachments before any town state changes; errors name the
+    // bad path so the caller can fix it and report again.
+    const images = normalizeAttachmentPaths(params.images);
+    const attachments = normalizeAttachmentPaths(params.attachments);
+    validateAttachmentPaths("images", images);
+    validateAttachmentPaths("attachments", attachments);
+    const attachmentBlocks = reportAttachmentBlocks(images, attachments);
     const now = Date.now();
     db.prepare(`UPDATE town_threads SET state=?, result=?, blocker=?, recommendation=?, active_since=NULL, updated_at=?, last_report_at=? WHERE thread_id=?`).run(
       params.state, params.result ?? null, params.state === "blocked" ? params.blocker : null,
@@ -2341,6 +2485,7 @@ export default async function plugin(bb: BbPluginApi) {
       `report:${now}:${randomUUID()}`,
       summary,
       reviewToWorker ? row.worker_thread_id! : undefined,
+      attachmentBlocks.length > 0 ? attachmentBlocks : undefined,
     );
     if (!delivered) {
       throw new Error(reviewToWorker
@@ -3776,7 +3921,8 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name: "polecat_report",
-    description: "Report managed work state and evidence. Polecats report to the Mayor; reviewers report to whoever commissioned the review. Use ready, not complete; blocked requires blocker and recommendation.",
+    description:
+      "Report managed work state and evidence. Polecats report to the Mayor; reviewers report to whoever commissioned the review. Use ready, not complete; blocked requires blocker and recommendation. Attach evidence by absolute path: images (pictures, e.g. screenshots) and attachments (other files) are delivered with the report message, up to 10 per field.",
     parameters: reportParams,
     async execute(params, context) {
       if (!context.threadId) throw new Error("polecat_report requires a thread context.");
