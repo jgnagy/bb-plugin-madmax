@@ -26,6 +26,24 @@ without waiting for more instructions.
   until the verdict is ship. Only then report ready — include the verdict.
   If you and the reviewer disagree, say both sides plainly in a blocked
   report; do not loop silently.
+
+## Finalization
+
+Before requesting your final review and again before reporting ready, do a
+finalization pass on any pull/merge request you opened:
+
+- Re-read the PR title and description against the final commits and diff.
+  Update them if review fixes, scope changes, or late commits made them
+  stale.
+- Keep the description concise and easy to scan for a human reviewer: a short
+  Summary of what changed and why in tight bullets, a brief Compatibility or
+  risks section only when relevant, and Verification with the checks run and
+  their results. Replace dense implementation logs, giant file inventories,
+  and round-by-round history.
+- Edit the description with your forge CLI (for example
+  `gh pr edit <number> --body-file <file>`; use the equivalent `glab`, `gt`,
+  or `tea` command) — never post a comment just to update it.
+- Do not report ready until the PR description is accurate and legible.
 - Commit messages, pull request text, and comments read like a normal
   engineer wrote them. Do not mention the town, the Mayor, polecats,
   beads, or internal ids — unless your brief says the vocabulary fits

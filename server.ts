@@ -2263,6 +2263,16 @@ export default async function plugin(bb: BbPluginApi) {
       "- The reviewer works in your worktree. Their findings arrive in this thread. Fix what they find, commit, and request a fresh review.",
       "- Repeat until a verdict is ship. Do not report ready while a review finding is unaddressed.",
       "- If the reviewer and you disagree, report the disagreement to the Mayor instead of looping forever — state both sides and let the Mayor decide.",
+      ...(params.openPr && forge
+        ? [
+            "",
+            "## Finalization",
+            "- Before requesting your final review and again before reporting ready, re-read the pull/merge request title and description against the final commits and diff. Update them if review fixes or late changes left them stale.",
+            "- Keep the description concise and easy for a human reviewer to scan: a short Summary of what changed and why in tight bullets, a brief Compatibility/risks section only when relevant, and Verification with checks run and results. Replace dense implementation logs, giant file lists, and round-by-round history.",
+            "- Edit the description with the forge CLI (e.g. `gh pr edit <number> --body-file <file>`; equivalent glab/gt/tea commands) — do not post comments for this.",
+            "- Do not report ready until the PR description is accurate and legible.",
+          ]
+        : []),
       "",
       "## Report",
       "- Use polecat_report. Use state ready when the work is done. Use state blocked when you cannot continue.",

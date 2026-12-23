@@ -47,6 +47,11 @@ HIGH/MEDIUM/LOW confidence, verification of the HIGH findings, then a
 ship/fix verdict — and findings route straight back to the worker. You can
 also commission one yourself for an owner-level deep dive.
 
+Before reporting ready, polecats do a finalization pass on any PR they
+opened: the title and description are kept concise, legible for a human
+reviewer, and synchronized with the final commits — no dense implementation
+logs or stale round-by-round details.
+
 **PR review as a task.** Point the Mayor at someone else's pull request:
 it finds or creates the rig, mints a dedicated bead, and spawns reviewer
 threads that check out the PR. The Mayor compiles the findings and drafts
