@@ -112,7 +112,7 @@ beads, polecats, or Mayors in them.
 | Polecat | A worker thread in a rig project, in a bb-managed worktree |
 | Bead / Convoy | `bd` work items and epics in the town ledger; plugin maps bead ↔ thread |
 | Sling / Nudge | `town_sling` / `town_nudge` → `threads.spawn` / `threads.send` |
-| Report | `polecat_report` (ready/blocked) → durable outbox → Mayor thread |
+| Report | `polecat_report` (ready/blocked) → durable outbox → Mayor thread; screenshots/files attach by absolute path (`images`/`attachments`) |
 | Deacon | Background supervisor: reconcile, stall detection, lease heartbeats |
 | Polecat self-review | `polecat_request_review` in the polecat's own worktree; findings route back to the polecat |
 | Refinery | `town_verify` → polecat review loop → `town_land` → `town_complete` (auto on merge) |
