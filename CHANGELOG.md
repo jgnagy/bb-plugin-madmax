@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0](https://github.com/jgnagy/bb-plugin-madmax/compare/v0.8.1...v0.9.0) (2026-12-23)
+
+
+### Features
+
+* attach screenshots and files to polecat_report messages ([aeb957c](https://github.com/jgnagy/bb-plugin-madmax/commit/aeb957c13b78c21d9428409d60294f9f9891111a))
+
+
+### Bug Fixes
+
+* bound and harden report attachment delivery ([997f6f1](https://github.com/jgnagy/bb-plugin-madmax/commit/997f6f1ace4ba892ab65935ff268edb3bc80e2cf))
+* enforce attachment caps and filenames at delivery time ([ddca271](https://github.com/jgnagy/bb-plugin-madmax/commit/ddca2715388e3c078ad53399c859007bd996babe))
+* re-enforce attachment rules at delivery time ([a69efc9](https://github.com/jgnagy/bb-plugin-madmax/commit/a69efc99953af806a2d7ce5308d2f7d13f6ccb0c))
+
 ## [0.8.1](https://github.com/jgnagy/bb-plugin-madmax/compare/v0.8.0...v0.8.1) (2026-12-07)
 
 
