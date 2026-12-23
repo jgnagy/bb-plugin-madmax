@@ -184,6 +184,7 @@ describe("madmax town backend", () => {
     expect(polecatPrompt).toContain("release-ritual");
     expect(polecatPrompt).toContain("flaky-tests");
     expect(polecatPrompt).not.toContain("budgeting");
+    expect(polecatPrompt).not.toContain("## Finalization");
   });
 
   it("slings with owner-approved PR authorization in the brief", async () => {
@@ -205,6 +206,9 @@ describe("madmax town backend", () => {
     expect(prompt).toContain("The owner approved opening a pull request for this task.");
     expect(prompt).toContain("gh pr create");
     expect(prompt).toContain("Put the pull/merge request URL in your final report.");
+    expect(prompt).toContain("## Finalization");
+    expect(prompt).toContain("gh pr edit");
+    expect(prompt).toContain("Do not report ready until the PR description is accurate and legible.");
   });
 
   it("adopts an existing thread as a polecat and re-points a Mayor", async () => {
